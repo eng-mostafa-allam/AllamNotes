@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="docs/readme-banner.png" width="100%" alt="AllamNotes: a handwriting-first notebook for Android" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme-banner.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme-banner-light.png" />
+    <img src="docs/readme-banner.png" width="100%" alt="AllamNotes: a handwriting-first notebook for Android" />
+  </picture>
 </p>
 
 <h1 align="center">AllamNotes</h1>
