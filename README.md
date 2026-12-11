@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme-banner.png" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/readme-banner-light.png" />
-    <img src="docs/readme-banner.png" width="100%" alt="AllamNotes: a handwriting-first notebook for Android" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/allamnotes-banner-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/allamnotes-banner-light.png" />
+    <img src="docs/allamnotes-banner-dark.png" width="100%" alt="AllamNotes: a handwriting-first notebook for Android" />
   </picture>
 </p>
 
