@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name" translatable="false">xnotes</string>
+    <string name="app_name" translatable="false">AllamNotes</string>
 
     <!-- Tools and toolbar items -->
     <string name="tool_pen">Pen</string>
@@ -931,7 +931,7 @@
     <string name="mit_license">MIT License</string>
     <string name="version_n">Version %1$s</string>
     <string name="version_copied">Version copied</string>
-    <string name="icon_bubblegum">Bubblegum and violet</string>
+    <string name="icon_bubblegum">AllamNotes</string>
     <string name="icon_cream_rose">Cream and rose</string>
     <string name="icon_ink_tile">Ink tile</string>
     <string name="icon_graphite">Graphite</string>

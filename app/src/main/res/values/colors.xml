@@ -2,7 +2,7 @@
 <resources>
     <color name="window_bg">#0A0A0A</color>
     <!-- Launcher icon tiles, one per icon. -->
-    <color name="ic_launcher_background">#FF0D0B13</color>
+    <color name="ic_launcher_background">#FF142C4A</color>
     <color name="ic_launcher_background_cream_rose">#FF0C0B0E</color>
     <color name="ic_launcher_background_ink_tile">#FFFF6B9A</color>
     <color name="ic_launcher_background_graphite">#FF0D0D10</color>

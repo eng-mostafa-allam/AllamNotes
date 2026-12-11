@@ -1,17 +1,78 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Launcher icon foreground: the broad-nib X on its slab, the slab's top faces lit. -->
+<!-- AllamNotes adaptive icon foreground: folded two-tone 'A' monogram with fountain-pen nib accent. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- Subtle grounded shadow behind the monogram -->
     <path
-        android:fillColor="#FF4A34B0"
-        android:pathData="M32.292,41.354L44.292,57.354L32.292,73.354L38.292,73.354L51.383,66.809L56.292,73.354L62.292,73.354L75.708,66.646L63.708,50.646L75.708,34.646L69.708,34.646L56.617,41.191L51.708,34.646L45.708,34.646Z" />
+        android:fillColor="#38050C19"
+        android:pathData="M52.24,34.26Q51.40,31.80 54.00,31.80L56.80,31.80Q59.40,31.80 60.37,34.21L77.23,75.89Q78.20,78.30 75.60,78.30L69.80,78.30Q67.20,78.30 66.36,75.84Z" />
     <path
-        android:fillColor="#FF8D73FF"
-        android:pathData="M45.708,34.646L32.292,41.354L38.292,41.354L51.708,34.646ZM69.708,34.646L56.617,41.191L56.739,41.354L62.292,41.354L75.708,34.646Z" />
+        android:fillColor="#38050C19"
+        android:pathData="M50.43,34.21Q51.40,31.80 54.00,31.80L56.80,31.80Q59.40,31.80 58.56,34.26L44.44,75.84Q43.60,78.30 41.00,78.30L35.20,78.30Q32.60,78.30 33.57,75.89Z" />
     <path
-        android:fillColor="#FFFF6B9A"
-        android:pathData="M51.708,34.646L38.292,41.354L50.292,57.354L38.292,73.354L51.708,66.646L54.484,62.944L62.292,73.354L75.708,66.646L63.708,50.646L75.708,34.646L62.292,41.354L59.516,45.056Z" />
+        android:fillColor="#30050C19"
+        android:pathData="M45.50,61.80H65.30A3.60,3.60 0 0,1 68.90,65.40A3.60,3.60 0 0,1 65.30,69.00H45.50A3.60,3.60 0 0,1 41.90,65.40A3.60,3.60 0 0,1 45.50,61.80Z" />
+
+    <!-- Luminous azure crossbar bridging both legs -->
+    <path android:pathData="M44.10,59.00H63.90A3.60,3.60 0 0,1 67.50,62.60A3.60,3.60 0 0,1 63.90,66.20H44.10A3.60,3.60 0 0,1 40.50,62.60A3.60,3.60 0 0,1 44.10,59.00Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="40"
+                android:startY="62"
+                android:endX="68"
+                android:endY="62">
+                <item android:offset="0.0" android:color="#FF70B8FC" />
+                <item android:offset="0.5" android:color="#FF9ED6FF" />
+                <item android:offset="1.0" android:color="#FF5CA2EC" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Right leg: calm sky-slate gradient -->
+    <path android:pathData="M50.84,31.46Q50.00,29.00 52.60,29.00L55.40,29.00Q58.00,29.00 58.97,31.41L75.83,73.09Q76.80,75.50 74.20,75.50L68.40,75.50Q65.80,75.50 64.96,73.04Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="29"
+                android:endX="76"
+                android:endY="76">
+                <item android:offset="0.0" android:color="#FF8CCCFF" />
+                <item android:offset="0.5" android:color="#FF569CE4" />
+                <item android:offset="1.0" android:color="#FF3770B2" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Subtle diagonal fold crease where left leg meets right leg at the crown -->
+    <path
+        android:fillColor="#2A091930"
+        android:pathData="M54.00,29.90L58.40,29.90L59.40,32.40L56.10,41.80L52.60,36.20Z" />
+
+    <!-- Left leg: crisp paper-white to cool ice gradient -->
+    <path android:pathData="M49.03,31.41Q50.00,29.00 52.60,29.00L55.40,29.00Q58.00,29.00 57.16,31.46L43.04,73.04Q42.20,75.50 39.60,75.50L33.80,75.50Q31.20,75.50 32.17,73.09Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="29"
+                android:endX="32"
+                android:endY="76">
+                <item android:offset="0.0" android:color="#FFFFFFFF" />
+                <item android:offset="0.6" android:color="#FFF0F7FF" />
+                <item android:offset="1.0" android:color="#FFD6E8FA" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Fountain-pen nib breather dot centered inside the upper counter -->
+    <path
+        android:fillColor="#F0A8DEFF"
+        android:pathData="M54.00,48.80a2.70,2.70 0 1,0 0,5.40a2.70,2.70 0 1,0 0,-5.40Z" />
 </vector>

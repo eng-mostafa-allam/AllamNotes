@@ -1,15 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Themed-icon layer: the X solid, its slab at 30%; the launcher supplies the tint. -->
+<!-- Themed-icon monochrome layer for AllamNotes: clean white 'A' monogram with tonal right leg and nib dot. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
     <path
         android:fillColor="#FFFFFFFF"
-        android:fillAlpha="0.3"
-        android:pathData="M44.292,57.354L32.292,73.354L38.292,73.354L50.292,57.354L38.292,41.354L51.708,34.646L45.708,34.646L32.292,41.354ZM51.383,66.809L56.292,73.354L62.292,73.354L54.484,62.944L51.708,66.646L38.292,73.354ZM69.708,34.646L56.617,41.191L51.708,34.646L59.516,45.056L62.292,41.354L75.708,34.646Z" />
+        android:fillAlpha="0.65"
+        android:pathData="M44.10,59.00H63.90A3.60,3.60 0 0,1 67.50,62.60A3.60,3.60 0 0,1 63.90,66.20H44.10A3.60,3.60 0 0,1 40.50,62.60A3.60,3.60 0 0,1 44.10,59.00Z" />
+
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M51.708,34.646L38.292,41.354L50.292,57.354L38.292,73.354L51.708,66.646L54.484,62.944L62.292,73.354L75.708,66.646L63.708,50.646L75.708,34.646L62.292,41.354L59.516,45.056Z" />
+        android:fillAlpha="0.65"
+        android:pathData="M50.84,31.46Q50.00,29.00 52.60,29.00L55.40,29.00Q58.00,29.00 58.97,31.41L75.83,73.09Q76.80,75.50 74.20,75.50L68.40,75.50Q65.80,75.50 64.96,73.04Z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M49.03,31.41Q50.00,29.00 52.60,29.00L55.40,29.00Q58.00,29.00 57.16,31.46L43.04,73.04Q42.20,75.50 39.60,75.50L33.80,75.50Q31.20,75.50 32.17,73.09Z" />
+
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54.00,48.80a2.70,2.70 0 1,0 0,5.40a2.70,2.70 0 1,0 0,-5.40Z" />
 </vector>

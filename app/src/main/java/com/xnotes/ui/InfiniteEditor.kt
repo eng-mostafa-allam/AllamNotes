@@ -155,6 +155,10 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     var tool by mutableStateOf(Tool.PEN)
         private set
 
+    /** Bumped whenever any stroke tool's [ToolConfig] changes so Compose readers recompose immediately. */
+    var toolConfigVersion by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
     /** The active ink colour, used by any tool without a colour override of its own. */
     var inkColor by mutableStateOf(InkPalette.DEFAULT)
         private set
@@ -1056,6 +1060,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     fun setToolConfig(forTool: Tool, config: ToolConfig) {
         toolConfigs[forTool] = config
+        toolConfigVersion++
     }
 
     fun armShapeConfig(config: ShapeConfig) {
@@ -1073,11 +1078,14 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
      * The stored style for [tool], without the ink colour folded in. The popups edit this, and it
      * is what gets persisted, so a pen tuned here is the same pen on a note.
      */
-    override fun toolConfig(tool: Tool): ToolConfig =
-        toolConfigs.getOrPut(tool) { ToolDefaults.configFor(tool) }
+    override fun toolConfig(tool: Tool): ToolConfig {
+        toolConfigVersion
+        return toolConfigs.getOrPut(tool) { ToolDefaults.configFor(tool) }
+    }
 
     override fun updateToolConfig(tool: Tool, config: ToolConfig) {
         toolConfigs[tool] = config
+        toolConfigVersion++
         onToolStyleChanged?.invoke()
     }
 

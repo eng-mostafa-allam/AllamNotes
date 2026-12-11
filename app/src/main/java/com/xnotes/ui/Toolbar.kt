@@ -150,8 +150,22 @@ fun Toolbar(
 
     val look = LocalToolbarLook.current
     val mainBar: @Composable () -> Unit = {
-        // Pinned outside the scrolling strip, so closing a split pane is always one tap away.
+        // Sidebar pinned at far left (always 1-tap away even when collapsed); close-pane pinned at far right.
         ToolbarFrame(
+            leading = {
+                BarEndGap()
+                ToolbarIcon(
+                    icon = XnotesIcons.sidebar,
+                    contentDescription = stringResource(R.string.side_panel),
+                    active = editor.sidebarVisible,
+                    shortcut = Keys.SIDEBAR,
+                ) {
+                    configForTool = null
+                    switcherIndex = null
+                    editor.toggleSidebar()
+                }
+                Rule()
+            },
             trailing = {
                 onClosePane?.let {
                     ClosePaneButton(it)
@@ -273,7 +287,7 @@ fun Toolbar(
                                 dotDp = (w.toFloat() * 1.25f + 3f).coerceIn(4f, 16f),
                             ) {
                                 editor.selectTool(activePenTool)
-                                editor.updateToolConfig(activePenTool, currentConfig.copy(baseWidth = w))
+                                editor.updateToolConfig(activePenTool, editor.toolConfig(activePenTool).copy(baseWidth = w))
                             }
                         }
                         Separator()
@@ -313,8 +327,9 @@ fun Toolbar(
                             contentDescription = stringResource(R.string.highlighter_straight_line),
                             active = hlConfig.straightLine,
                         ) {
+                            val latest = editor.toolConfig(Tool.HIGHLIGHTER)
                             editor.selectTool(Tool.HIGHLIGHTER)
-                            editor.updateToolConfig(Tool.HIGHLIGHTER, hlConfig.copy(straightLine = !hlConfig.straightLine))
+                            editor.updateToolConfig(Tool.HIGHLIGHTER, latest.copy(straightLine = !latest.straightLine))
                         }
                         Separator()
                         hlWidths.forEach { w ->
@@ -324,7 +339,7 @@ fun Toolbar(
                                 dotDp = (w.toFloat() * 0.34f + 4f).coerceIn(6f, 18f),
                             ) {
                                 editor.selectTool(Tool.HIGHLIGHTER)
-                                editor.updateToolConfig(Tool.HIGHLIGHTER, hlConfig.copy(baseWidth = w))
+                                editor.updateToolConfig(Tool.HIGHLIGHTER, editor.toolConfig(Tool.HIGHLIGHTER).copy(baseWidth = w))
                             }
                         }
                         Separator()
@@ -370,7 +385,6 @@ fun Toolbar(
                         ToolbarIcon(XnotesIcons.ruler, stringResource(R.string.tool_ruler), active = editor.rulerVisible) { editor.toggleRuler() }
                         NoteInsertMenu(editor, onInsertImage, onTakePhoto, onAddStickers, onInsertAudio, onRecordAudio)
                         Separator()
-                        ToolbarIcon(XnotesIcons.sidebar, stringResource(R.string.side_panel), active = editor.sidebarVisible, shortcut = Keys.SIDEBAR) { editor.toggleSidebar() }
                         ToolbarIcon(XnotesIcons.search, stringResource(R.string.search), active = editor.searchOpen, shortcut = Keys.SEARCH) { editor.toggleSearch() }
                         NoteSettingsButton(editor, fullscreen, onToggleFullscreen, onImportTemplate)
                     }
@@ -445,10 +459,11 @@ private fun WidthDotButton(
 ) {
     val palette = LocalPalette.current
     val bar = LocalBar.current
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = Modifier
             .size(bar.button)
-            .clickable(onClick = onClick),
+            .clickable(interaction, indication = null, role = Role.RadioButton, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Box(

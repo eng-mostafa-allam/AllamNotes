@@ -592,6 +592,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     var tool by mutableStateOf(Tool.DEFAULT)
         private set
+    /** Bumped whenever any stroke tool's [ToolConfig] changes so Compose toolbars/sub-rows recompose immediately. */
+    var toolConfigVersion by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
     var palette by mutableStateOf(state.palette)
         private set
     /** How round the chrome is, [Preferences.cornerStyle]. */
@@ -2974,6 +2977,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         shapeConfig = settings.shapeConfig
         controller.shapeConfig = settings.shapeConfig
         for (t in ToolDefaults.persistedTools) controller.setToolConfig(t, settings.configFor(t))
+        toolConfigVersion++
         controller.inkColor = toolbarColors[activeColorIndex]
         selectTool(settings.lastTool)
         pushToolsToCanvas()
@@ -3245,6 +3249,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val fromCanvas = infiniteOrNull
         if (fromCanvas != null && canvasOpen) {
             for (t in ToolDefaults.persistedTools) controller.setToolConfig(t, fromCanvas.toolConfig(t))
+            toolConfigVersion++
             controller.shapeConfig = fromCanvas.shapeConfig
             shapeConfig = fromCanvas.shapeConfig
             activeColorIndex = fromCanvas.activeColorIndex
@@ -8166,8 +8171,11 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         controller.shapeConfig = config
     }
 
-    /** The live config for a stroke tool (read by its config popup). */
-    override fun toolConfig(tool: Tool): com.xnotes.core.tools.ToolConfig = controller.configFor(tool)
+    /** The live config for a stroke tool (read by its config popup and quick toolbar sub-row). */
+    override fun toolConfig(tool: Tool): com.xnotes.core.tools.ToolConfig {
+        toolConfigVersion
+        return controller.configFor(tool)
+    }
 
     override val hostShapeConfig: ShapeConfig get() = shapeConfig
     override val hostToolbarColors: List<Rgba> get() = toolbarColors
@@ -8179,6 +8187,8 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     override fun updateToolConfig(tool: Tool, config: com.xnotes.core.tools.ToolConfig) {
         controller.setToolConfig(tool, config.copy(rgba = controller.inkColor))
+        toolConfigVersion++
+        settingsDirty = true
     }
 
     /** The colours a picker offers as recent: the ones used, then the toolbar's own. */

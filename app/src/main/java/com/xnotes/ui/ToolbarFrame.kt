@@ -498,6 +498,7 @@ private fun Modifier.carriesToolbar(move: ToolbarMove, look: ToolbarLook, thickn
  */
 @Composable
 internal fun ToolbarFrame(
+    leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
@@ -535,15 +536,17 @@ internal fun ToolbarFrame(
     // A carried bar fades where it stands, so the mark of where it will land reads over it.
     val carried by animateFloatAsState(if (move?.landing != null) 0.45f else 1f, tween(150), label = "toolbarCarried")
     val carry = if (move != null) Modifier.carriesToolbar(move, look, bar.thickness).graphicsLayer { alpha = carried } else Modifier
+    var leadingSize by remember { mutableIntStateOf(0) }
     var tools by remember { mutableIntStateOf(0) }
     var pinned by remember { mutableIntStateOf(0) }
-    if (move != null) SideEffect { move.hug = (tools + pinned).toFloat() }
+    if (move != null) SideEffect { move.hug = (leadingSize + tools + pinned).toFloat() }
     CompositionLocalProvider(LocalBar provides bar, LocalMenuOffset provides menuOffset, LocalTipSide provides tipSide) {
         if (bar.vertical) {
             Column(
                 stretch.width(bar.thickness).then(carry).then(surface),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                if (leading != null) Column(Modifier.onSizeChanged { leadingSize = it.height }, horizontalAlignment = Alignment.CenterHorizontally) { leading() }
                 Column(
                     Modifier
                         .weight(1f, fill = !look.floating)
@@ -560,6 +563,7 @@ internal fun ToolbarFrame(
                 stretch.height(bar.thickness).then(carry).then(surface),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (leading != null) Row(Modifier.onSizeChanged { leadingSize = it.width }, verticalAlignment = Alignment.CenterVertically) { leading() }
                 Row(
                     Modifier
                         .weight(1f, fill = !look.floating)
