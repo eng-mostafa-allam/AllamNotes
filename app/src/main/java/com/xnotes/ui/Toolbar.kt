@@ -9,9 +9,11 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -20,6 +22,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -86,7 +89,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private enum class ToolbarSubRow { NONE, PEN, HIGHLIGHTER, MORE_TOOLS }
+internal enum class ToolbarSubRow { NONE, PEN, HIGHLIGHTER, MORE_TOOLS }
+
+internal val PEN_TOOLS = listOf(Tool.PEN, Tool.DASHED, Tool.CALLIGRAPHY, Tool.SPEED, Tool.TAPER)
+
+@Composable
+internal fun strokeToolIcons(): Map<Tool, ImageVector> = mapOf(
+    Tool.PEN to ImageVector.vectorResource(R.drawable.ic_stroke_regular),
+    Tool.DASHED to ImageVector.vectorResource(R.drawable.ic_stroke_dashed),
+    Tool.CALLIGRAPHY to ImageVector.vectorResource(R.drawable.ic_stroke_calligraphy),
+    Tool.SPEED to ImageVector.vectorResource(R.drawable.ic_stroke_speed),
+    Tool.TAPER to ImageVector.vectorResource(R.drawable.ic_stroke_taper),
+    Tool.HIGHLIGHTER to ImageVector.vectorResource(R.drawable.ic_stroke_highlighter),
+)
 
 @Composable
 fun Toolbar(
@@ -102,6 +117,17 @@ fun Toolbar(
     onRecordAudio: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     onOpenFile: (String) -> Unit = {},
+    inSplit: Boolean = false,
+    isSameFileSplit: Boolean = false,
+    onOpenSameFileSplit: () -> Unit = {},
+    onOpenSecondFile: (String) -> Unit = {},
+    onSwapSplitPanes: () -> Unit = {},
+    onCloseSecondPane: () -> Unit = {},
+    onExportMarkdown: () -> Unit = {},
+    onExportPdf: (() -> Unit)? = null,
+    onAiStudy: () -> Unit = {},
+    onMcqExam: () -> Unit = {},
+    onAiVisualMargin: () -> Unit = {},
 ) {
     // The five stroke tools use the designed vector drawables (res/drawable/ic_stroke_*),
     // tinted at the call site like every other icon; the rest use the built-in line set.
@@ -128,19 +154,22 @@ fun Toolbar(
     var switcherIndex by remember { mutableStateOf<Int?>(null) }
     var subRow by remember { mutableStateOf(ToolbarSubRow.NONE) }
     var lastWriteTool by remember { mutableStateOf(Tool.PEN) }
-    val penTools = remember { listOf(Tool.PEN, Tool.DASHED, Tool.CALLIGRAPHY, Tool.SPEED, Tool.TAPER) }
-    val activePenTool = if (editor.tool in penTools) editor.tool else Tool.PEN
+    var lastPenTool by remember { mutableStateOf(Tool.PEN) }
+    val penTools = PEN_TOOLS
+    val activePenTool = if (editor.tool in penTools) editor.tool else lastPenTool
     val writeLocked = editor.tool == Tool.PAN
 
     LaunchedEffect(editor.tool) {
         if (editor.tool != Tool.PAN) lastWriteTool = editor.tool
+        if (editor.tool in penTools) lastPenTool = editor.tool
     }
 
-    // Auto-hide Pen / Highlighter sub-row once the user starts writing on the canvas.
+    // Auto-hide Pen / Highlighter sub-row and tool popups once the user starts writing on the canvas.
     var lastPressSeq by remember { mutableStateOf(editor.canvasPressSeq) }
     LaunchedEffect(editor.canvasPressSeq) {
         if (editor.canvasPressSeq != lastPressSeq) {
             lastPressSeq = editor.canvasPressSeq
+            configForTool = null
             if (subRow == ToolbarSubRow.PEN || subRow == ToolbarSubRow.HIGHLIGHTER) {
                 subRow = ToolbarSubRow.NONE
                 switcherIndex = null
@@ -150,7 +179,7 @@ fun Toolbar(
 
     val look = LocalToolbarLook.current
     val mainBar: @Composable () -> Unit = {
-        // Sidebar pinned at far left (always 1-tap away even when collapsed); close-pane pinned at far right.
+        // Sidebar + Side-by-Side pinned at far left (always 1-tap away even when collapsed); close-pane pinned at far right.
         ToolbarFrame(
             leading = {
                 BarEndGap()
@@ -164,6 +193,19 @@ fun Toolbar(
                     switcherIndex = null
                     editor.toggleSidebar()
                 }
+                SplitViewToolbarButton(
+                    editor = editor,
+                    inSplit = inSplit,
+                    isSameFileSplit = isSameFileSplit,
+                    onOpenSameFile = onOpenSameFileSplit,
+                    onOpenSecondFile = onOpenSecondFile,
+                    onSwapPanes = onSwapSplitPanes,
+                    onCloseSecondPane = onCloseSecondPane,
+                    onOpenMenu = {
+                        configForTool = null
+                        switcherIndex = null
+                    },
+                )
                 Rule()
             },
             trailing = {
@@ -260,116 +302,45 @@ fun Toolbar(
         }
     }
 
+    val isVerticalSubBar = look.position == ToolbarPosition.LEFT || look.position == ToolbarPosition.RIGHT
     val subBar: @Composable () -> Unit = {
         AnimatedVisibility(
             visible = subRow != ToolbarSubRow.NONE,
-            enter = expandVertically(tween(170)) + fadeIn(tween(150)),
-            exit = shrinkVertically(tween(150)) + fadeOut(tween(120)),
+            enter = (if (isVerticalSubBar) expandHorizontally(tween(170)) else expandVertically(tween(170))) + fadeIn(tween(150)),
+            exit = (if (isVerticalSubBar) shrinkHorizontally(tween(150)) else shrinkVertically(tween(150))) + fadeOut(tween(120)),
         ) {
             ToolbarSubRowPill(position = look.position) {
                 when (subRow) {
-                    ToolbarSubRow.PEN -> {
-                        val currentConfig = editor.toolConfig(activePenTool)
-                        val penWidths = remember { listOf(2.0, 3.0, 5.0, 8.0, 12.0) }
-                        penTools.forEach { t ->
-                            val icon = toolIcons[t] ?: return@forEach
-                            ToolbarIcon(
-                                icon = icon,
-                                contentDescription = stringResource(t.labelRes),
-                                active = editor.tool == t,
-                            ) { editor.selectTool(t) }
-                        }
-                        Separator()
-                        penWidths.forEach { w ->
-                            WidthDotButton(
-                                width = w,
-                                selected = abs(currentConfig.baseWidth - w) < 0.5,
-                                dotDp = (w.toFloat() * 1.25f + 3f).coerceIn(4f, 16f),
-                            ) {
-                                editor.selectTool(activePenTool)
-                                editor.updateToolConfig(activePenTool, editor.toolConfig(activePenTool).copy(baseWidth = w))
-                            }
-                        }
-                        Separator()
-                        val swatchCount = maxOf(editor.toolbarColorCount, 8).coerceAtMost(editor.toolbarColors.size)
-                        editor.toolbarColors.take(swatchCount).forEachIndexed { i, color ->
-                            Box {
-                                Swatch(
-                                    color = color.toComposeColor(),
-                                    active = i == editor.activeColorIndex,
-                                    drag = editor,
-                                    ink = color,
-                                    onClick = { if (i == editor.activeColorIndex) switcherIndex = i else editor.pickColor(i) },
-                                )
-                                if (switcherIndex == i) ColorSwitcherPopup(editor, i) { switcherIndex = null }
-                            }
-                        }
-                        Separator()
-                        Box {
-                            ToolbarIcon(
-                                icon = XnotesIcons.sliders,
-                                contentDescription = stringResource(R.string.more_tool_settings),
-                                active = configForTool == activePenTool,
-                            ) {
-                                configForTool = if (configForTool == activePenTool) null else activePenTool
-                            }
-                            if (configForTool == activePenTool) {
-                                ToolConfigPopup(editor, activePenTool) { configForTool = null }
-                            }
-                        }
-                    }
+                    ToolbarSubRow.PEN -> PenSubRowContent(
+                        host = editor,
+                        drag = editor,
+                        activeTool = editor.tool,
+                        activePenTool = activePenTool,
+                        toolIcons = toolIcons,
+                        toolbarColors = editor.toolbarColors,
+                        toolbarColorCount = editor.toolbarColorCount,
+                        activeColorIndex = editor.activeColorIndex,
+                        onSelectTool = { editor.selectTool(it) },
+                        onPickColor = { editor.pickColor(it) },
+                        switcherIndex = switcherIndex,
+                        setSwitcherIndex = { switcherIndex = it },
+                        configForTool = configForTool,
+                        setConfigForTool = { configForTool = it },
+                    )
 
-                    ToolbarSubRow.HIGHLIGHTER -> {
-                        val hlConfig = editor.toolConfig(Tool.HIGHLIGHTER)
-                        val hlWidths = remember { listOf(10.0, 16.0, 22.0, 30.0, 42.0) }
-                        ToolbarIcon(
-                            icon = XnotesIcons.minus,
-                            contentDescription = stringResource(R.string.highlighter_straight_line),
-                            active = hlConfig.straightLine,
-                        ) {
-                            val latest = editor.toolConfig(Tool.HIGHLIGHTER)
-                            editor.selectTool(Tool.HIGHLIGHTER)
-                            editor.updateToolConfig(Tool.HIGHLIGHTER, latest.copy(straightLine = !latest.straightLine))
-                        }
-                        Separator()
-                        hlWidths.forEach { w ->
-                            WidthDotButton(
-                                width = w,
-                                selected = abs(hlConfig.baseWidth - w) < 2.0,
-                                dotDp = (w.toFloat() * 0.34f + 4f).coerceIn(6f, 18f),
-                            ) {
-                                editor.selectTool(Tool.HIGHLIGHTER)
-                                editor.updateToolConfig(Tool.HIGHLIGHTER, editor.toolConfig(Tool.HIGHLIGHTER).copy(baseWidth = w))
-                            }
-                        }
-                        Separator()
-                        val swatchCount = maxOf(editor.toolbarColorCount, 8).coerceAtMost(editor.toolbarColors.size)
-                        editor.toolbarColors.take(swatchCount).forEachIndexed { i, color ->
-                            Box {
-                                Swatch(
-                                    color = color.toComposeColor(),
-                                    active = i == editor.activeColorIndex,
-                                    drag = editor,
-                                    ink = color,
-                                    onClick = { if (i == editor.activeColorIndex) switcherIndex = i else editor.pickColor(i) },
-                                )
-                                if (switcherIndex == i) ColorSwitcherPopup(editor, i) { switcherIndex = null }
-                            }
-                        }
-                        Separator()
-                        Box {
-                            ToolbarIcon(
-                                icon = XnotesIcons.sliders,
-                                contentDescription = stringResource(R.string.more_tool_settings),
-                                active = configForTool == Tool.HIGHLIGHTER,
-                            ) {
-                                configForTool = if (configForTool == Tool.HIGHLIGHTER) null else Tool.HIGHLIGHTER
-                            }
-                            if (configForTool == Tool.HIGHLIGHTER) {
-                                ToolConfigPopup(editor, Tool.HIGHLIGHTER) { configForTool = null }
-                            }
-                        }
-                    }
+                    ToolbarSubRow.HIGHLIGHTER -> HighlighterSubRowContent(
+                        host = editor,
+                        drag = editor,
+                        toolbarColors = editor.toolbarColors,
+                        toolbarColorCount = editor.toolbarColorCount,
+                        activeColorIndex = editor.activeColorIndex,
+                        onSelectTool = { editor.selectTool(it) },
+                        onPickColor = { editor.pickColor(it) },
+                        switcherIndex = switcherIndex,
+                        setSwitcherIndex = { switcherIndex = it },
+                        configForTool = configForTool,
+                        setConfigForTool = { configForTool = it },
+                    )
 
                     ToolbarSubRow.MORE_TOOLS -> {
                         val extraTools = listOf(
@@ -386,7 +357,22 @@ fun Toolbar(
                         NoteInsertMenu(editor, onInsertImage, onTakePhoto, onAddStickers, onInsertAudio, onRecordAudio)
                         Separator()
                         ToolbarIcon(XnotesIcons.search, stringResource(R.string.search), active = editor.searchOpen, shortcut = Keys.SEARCH) { editor.toggleSearch() }
-                        NoteSettingsButton(editor, fullscreen, onToggleFullscreen, onImportTemplate)
+                        ToolbarIcon(XnotesIcons.sparkles, stringResource(R.string.study_action)) { onAiStudy() }
+                        ToolbarIcon(XnotesIcons.mcqExam, stringResource(R.string.mcq_exam_action)) { onMcqExam() }
+                        if (!editor.readOnly) {
+                            ToolbarIcon(XnotesIcons.visualMargin, stringResource(R.string.margin_action)) { onAiVisualMargin() }
+                        }
+                        ToolbarIcon(XnotesIcons.exportDoc, stringResource(R.string.md_export_action)) { onExportMarkdown() }
+                        NoteSettingsButton(
+                            editor,
+                            fullscreen,
+                            onToggleFullscreen,
+                            onImportTemplate,
+                            onExportMarkdown = onExportMarkdown,
+                            onExportPdf = onExportPdf,
+                            onAiStudy = onAiStudy,
+                            onAiVisualMargin = if (!editor.readOnly) onAiVisualMargin else null,
+                        )
                     }
 
                     ToolbarSubRow.NONE -> Unit
@@ -395,7 +381,17 @@ fun Toolbar(
         }
     }
 
-    when (look.position) {
+    ToolbarWithSubRowLayout(position = look.position, mainBar = mainBar, subBar = subBar)
+}
+
+/** Arranges the primary toolbar and its expandable sub-row according to [position]. */
+@Composable
+internal fun ToolbarWithSubRowLayout(
+    position: ToolbarPosition,
+    mainBar: @Composable () -> Unit,
+    subBar: @Composable () -> Unit,
+) {
+    when (position) {
         ToolbarPosition.BOTTOM -> Column(horizontalAlignment = Alignment.CenterHorizontally) {
             subBar()
             mainBar()
@@ -415,15 +411,155 @@ fun Toolbar(
     }
 }
 
+/** Shared Pen sub-row: pen styles, quick width presets, color swatches, and detailed sliders popup. */
+@Composable
+internal fun PenSubRowContent(
+    host: ToolPopupHost,
+    drag: ColorDropHost,
+    activeTool: Tool,
+    activePenTool: Tool,
+    toolIcons: Map<Tool, ImageVector>,
+    toolbarColors: List<Rgba>,
+    toolbarColorCount: Int,
+    activeColorIndex: Int,
+    onSelectTool: (Tool) -> Unit,
+    onPickColor: (Int) -> Unit,
+    switcherIndex: Int?,
+    setSwitcherIndex: (Int?) -> Unit,
+    configForTool: Tool?,
+    setConfigForTool: (Tool?) -> Unit,
+) {
+    val currentConfig = host.toolConfig(activePenTool)
+    val penWidths = remember { listOf(2.0, 3.0, 5.0, 8.0, 12.0) }
+    PEN_TOOLS.forEach { t ->
+        val icon = toolIcons[t] ?: return@forEach
+        ToolbarIcon(
+            icon = icon,
+            contentDescription = stringResource(t.labelRes),
+            active = activeTool == t,
+        ) { onSelectTool(t) }
+    }
+    Separator()
+    penWidths.forEach { w ->
+        WidthDotButton(
+            width = w,
+            selected = abs(currentConfig.baseWidth - w) < 0.5,
+            dotDp = (w.toFloat() * 1.25f + 3f).coerceIn(4f, 16f),
+        ) {
+            onSelectTool(activePenTool)
+            host.updateToolConfig(activePenTool, host.toolConfig(activePenTool).copy(baseWidth = w))
+        }
+    }
+    Separator()
+    val swatchCount = maxOf(toolbarColorCount, 8).coerceAtMost(toolbarColors.size)
+    toolbarColors.take(swatchCount).forEachIndexed { i, color ->
+        Box {
+            Swatch(
+                color = color.toComposeColor(),
+                active = i == activeColorIndex,
+                drag = drag,
+                ink = color,
+                onClick = { if (i == activeColorIndex) setSwitcherIndex(i) else onPickColor(i) },
+            )
+            if (switcherIndex == i) ColorSwitcherPopup(host, i) { setSwitcherIndex(null) }
+        }
+    }
+    Separator()
+    Box {
+        ToolbarIcon(
+            icon = XnotesIcons.sliders,
+            contentDescription = stringResource(R.string.more_tool_settings),
+            active = configForTool == activePenTool,
+        ) {
+            setConfigForTool(if (configForTool == activePenTool) null else activePenTool)
+        }
+        if (configForTool == activePenTool) {
+            ToolConfigPopup(host, activePenTool) { setConfigForTool(null) }
+        }
+    }
+}
+
+/** Shared Highlighter sub-row: straight-line toggle, quick width presets, swatches, and sliders popup. */
+@Composable
+internal fun HighlighterSubRowContent(
+    host: ToolPopupHost,
+    drag: ColorDropHost,
+    toolbarColors: List<Rgba>,
+    toolbarColorCount: Int,
+    activeColorIndex: Int,
+    onSelectTool: (Tool) -> Unit,
+    onPickColor: (Int) -> Unit,
+    switcherIndex: Int?,
+    setSwitcherIndex: (Int?) -> Unit,
+    configForTool: Tool?,
+    setConfigForTool: (Tool?) -> Unit,
+) {
+    val hlConfig = host.toolConfig(Tool.HIGHLIGHTER)
+    val hlWidths = remember { listOf(10.0, 16.0, 22.0, 30.0, 42.0) }
+    ToolbarIcon(
+        icon = XnotesIcons.minus,
+        contentDescription = stringResource(R.string.highlighter_straight_line),
+        active = hlConfig.straightLine,
+    ) {
+        val latest = host.toolConfig(Tool.HIGHLIGHTER)
+        onSelectTool(Tool.HIGHLIGHTER)
+        host.updateToolConfig(Tool.HIGHLIGHTER, latest.copy(straightLine = !latest.straightLine))
+    }
+    Separator()
+    hlWidths.forEach { w ->
+        WidthDotButton(
+            width = w,
+            selected = abs(hlConfig.baseWidth - w) < 2.0,
+            dotDp = (w.toFloat() * 0.34f + 4f).coerceIn(6f, 18f),
+        ) {
+            onSelectTool(Tool.HIGHLIGHTER)
+            host.updateToolConfig(Tool.HIGHLIGHTER, host.toolConfig(Tool.HIGHLIGHTER).copy(baseWidth = w))
+        }
+    }
+    Separator()
+    val swatchCount = maxOf(toolbarColorCount, 8).coerceAtMost(toolbarColors.size)
+    toolbarColors.take(swatchCount).forEachIndexed { i, color ->
+        Box {
+            Swatch(
+                color = color.toComposeColor(),
+                active = i == activeColorIndex,
+                drag = drag,
+                ink = color,
+                onClick = { if (i == activeColorIndex) setSwitcherIndex(i) else onPickColor(i) },
+            )
+            if (switcherIndex == i) ColorSwitcherPopup(host, i) { setSwitcherIndex(null) }
+        }
+    }
+    Separator()
+    Box {
+        ToolbarIcon(
+            icon = XnotesIcons.sliders,
+            contentDescription = stringResource(R.string.more_tool_settings),
+            active = configForTool == Tool.HIGHLIGHTER,
+        ) {
+            setConfigForTool(if (configForTool == Tool.HIGHLIGHTER) null else Tool.HIGHLIGHTER)
+        }
+        if (configForTool == Tool.HIGHLIGHTER) {
+            ToolConfigPopup(host, Tool.HIGHLIGHTER) { setConfigForTool(null) }
+        }
+    }
+}
+
 /** Sleek NoteWise-style secondary pill rendered below (or beside) the main toolbar. */
 @Composable
-private fun ToolbarSubRowPill(
+internal fun ToolbarSubRowPill(
     position: ToolbarPosition,
-    content: @Composable RowScope.() -> Unit,
+    content: @Composable () -> Unit,
 ) {
     val look = LocalToolbarLook.current
-    val subBar = barMetrics(look.size).copy(vertical = false)
-    val tipSide = if (position == ToolbarPosition.BOTTOM) TipSide.ABOVE else TipSide.BELOW
+    val vertical = position == ToolbarPosition.LEFT || position == ToolbarPosition.RIGHT
+    val subBar = barMetrics(look.size).copy(vertical = vertical)
+    val tipSide = when (position) {
+        ToolbarPosition.BOTTOM -> TipSide.ABOVE
+        ToolbarPosition.LEFT -> TipSide.RIGHT
+        ToolbarPosition.RIGHT -> TipSide.LEFT
+        ToolbarPosition.TOP -> TipSide.BELOW
+    }
     val pad = when (position) {
         ToolbarPosition.BOTTOM -> PaddingValues(bottom = 6.dp, start = 10.dp, end = 10.dp)
         ToolbarPosition.LEFT -> PaddingValues(start = 6.dp, top = 10.dp, bottom = 10.dp)
@@ -435,23 +571,35 @@ private fun ToolbarSubRowPill(
         LocalMenuOffset provides DpOffset.Zero,
         LocalTipSide provides tipSide,
     ) {
-        Row(
-            modifier = Modifier
-                .padding(pad)
-                .barPill()
-                .height(subBar.thickness)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-            content = content,
-        )
+        if (vertical) {
+            Column(
+                modifier = Modifier
+                    .padding(pad)
+                    .barPill()
+                    .width(subBar.thickness)
+                    .verticalScroll(rememberScrollState())
+                    .padding(vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) { content() }
+        } else {
+            Row(
+                modifier = Modifier
+                    .padding(pad)
+                    .barPill()
+                    .height(subBar.thickness)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) { content() }
+        }
     }
 }
 
 /** Quick circular thickness preset button for the Pen / Highlighter sub-row. */
 @Composable
-private fun WidthDotButton(
+internal fun WidthDotButton(
     width: Double,
     selected: Boolean,
     dotDp: Float,
@@ -493,68 +641,7 @@ internal fun ThemeToggleToolbarIcon(isDark: Boolean, onToggle: () -> Unit) {
     )
 }
 
-/** Renders one toolbar item by id, reusing the same controls/popups the bar has always used. */
-@Composable
-private fun ToolbarItemView(
-    editor: Editor,
-    item: ToolbarItem,
-    toolIcons: Map<Tool, ImageVector>,
-    configForTool: Tool?,
-    setConfigForTool: (Tool?) -> Unit,
-    switcherIndex: Int?,
-    setSwitcherIndex: (Int?) -> Unit,
-    onOpenBackstage: () -> Unit,
-    onInsertImage: () -> Unit,
-    onAddStickers: () -> Unit,
-    onInsertAudio: () -> Unit,
-    onRecordAudio: () -> Unit,
-    onTakePhoto: () -> Unit,
-) {
-    when (item) {
-        ToolbarItem.HOME -> ToolbarIcon(XnotesIcons.prev, stringResource(R.string.toolbar_home)) { onOpenBackstage() }
-        ToolbarItem.SIDEBAR ->
-            ToolbarIcon(XnotesIcons.sidebar, stringResource(R.string.side_panel), active = editor.sidebarVisible, shortcut = Keys.SIDEBAR) { editor.toggleSidebar() }
-
-        ToolbarItem.PEN, ToolbarItem.DASHED, ToolbarItem.CALLIGRAPHY, ToolbarItem.SPEED,
-        ToolbarItem.TAPER, ToolbarItem.HIGHLIGHTER, ToolbarItem.ERASER, ToolbarItem.PAN,
-        ToolbarItem.SELECT, ToolbarItem.LASSO, ToolbarItem.SCREENSHOT, ToolbarItem.SHAPE,
-        ToolbarItem.TEXT, ToolbarItem.TEXT_BOX, ToolbarItem.TAPE, ToolbarItem.INSERT_SPACE -> {
-            val tool = Tool.fromId(item.id)
-            if (tool != null) ToolButton(editor, tool, toolIcons[tool], configForTool, setConfigForTool)
-        }
-
-        // Marks a PDF's text, so a note without a PDF has no use for it.
-        ToolbarItem.MARKUP ->
-            if (editor.hasPdf) ToolButton(editor, Tool.MARKUP, toolIcons[Tool.MARKUP], configForTool, setConfigForTool)
-
-        ToolbarItem.WAND ->
-            ToolbarIcon(XnotesIcons.magicWand, stringResource(R.string.tool_wand), active = editor.wandEnabled) { editor.toggleWand() }
-        ToolbarItem.RULER ->
-            ToolbarIcon(XnotesIcons.ruler, stringResource(R.string.tool_ruler), active = editor.rulerVisible) { editor.toggleRuler() }
-
-        ToolbarItem.IMAGE -> NoteInsertMenu(editor, onInsertImage, onTakePhoto, onAddStickers, onInsertAudio, onRecordAudio)
-
-        ToolbarItem.UNDO -> ToolbarIcon(XnotesIcons.undo, stringResource(R.string.undo), enabled = editor.canUndo, shortcut = Keys.UNDO) { editor.undo() }
-        ToolbarItem.REDO -> ToolbarIcon(XnotesIcons.redo, stringResource(R.string.redo), enabled = editor.canRedo, shortcut = Keys.REDO) { editor.redo() }
-        ToolbarItem.SEARCH ->
-            ToolbarIcon(XnotesIcons.search, stringResource(R.string.search), active = editor.searchOpen, shortcut = Keys.SEARCH) { editor.toggleSearch() }
-
-        ToolbarItem.COLORS -> editor.toolbarColors.take(editor.toolbarColorCount).forEachIndexed { i, color ->
-            Box {
-                Swatch(
-                    color = color.toComposeColor(),
-                    active = i == editor.activeColorIndex,
-                    drag = editor,
-                    ink = color,
-                    onClick = { if (i == editor.activeColorIndex) setSwitcherIndex(i) else editor.pickColor(i) },
-                )
-                if (switcherIndex == i) ColorSwitcherPopup(editor, i) { setSwitcherIndex(null) }
-            }
-        }
-    }
-}
-
-/** A stroke/edit tool button: arms the tool, and re-clicking an armed config tool opens its popup. */
+/** A stroke/edit tool button: arms the tool, and re-clicking an armed config tool toggles its popup. */
 @Composable
 private fun ToolButton(
     editor: Editor,
@@ -575,7 +662,7 @@ private fun ToolButton(
             shortcut = PAGED_TOOL_KEYS[tool],
         ) {
             if (armed && configurable) {
-                setConfigForTool(tool)
+                setConfigForTool(if (configForTool == tool) null else tool)
             } else {
                 editor.selectTool(tool)
                 setConfigForTool(null)
@@ -815,6 +902,7 @@ internal fun Rule() {
 @Composable
 private fun NoteInsertMenu(editor: Editor, onInsertImage: () -> Unit, onTakePhoto: () -> Unit, onAddStickers: () -> Unit, onInsertAudio: () -> Unit, onRecordAudio: () -> Unit) {
     var stickersOpen by remember { mutableStateOf(false) }
+    var stickyColorOpen by remember { mutableStateOf(false) }
     InsertButton(
         owner = editor,
         imageRows = listOf(
@@ -822,39 +910,91 @@ private fun NoteInsertMenu(editor: Editor, onInsertImage: () -> Unit, onTakePhot
             InsertRow(XnotesIcons.camera, stringResource(R.string.take_photo)) { onTakePhoto() },
             InsertRow(XnotesIcons.paste, stringResource(R.string.paste_image)) { editor.pasteImage() },
             InsertRow(XnotesIcons.sticker, stringResource(R.string.stickers), more = true) { stickersOpen = true },
+            InsertRow(XnotesIcons.note, stringResource(R.string.insert_sticky_note), more = true) { stickyColorOpen = true },
         ),
         onAudioFromFile = onInsertAudio,
         onRecord = onRecordAudio,
     ) {
-        if (stickersOpen) StickersMenu(editor, onAddStickers) { stickersOpen = false }
+        if (stickersOpen) {
+            StickersMenu(
+                userStickers = editor.stickers,
+                onInsertBuiltIn = { editor.insertBuiltInSticker(it) },
+                onInsertUserSticker = { editor.insertSticker(it) },
+                onRemoveUserSticker = { editor.removeSticker(it) },
+                onAddStickers = onAddStickers,
+                onDismiss = { stickersOpen = false },
+            )
+        }
+        if (stickyColorOpen) {
+            val prefs = remember(editor.prefsVersion) { editor.preferences }
+            StickyNotePicker(
+                initialKind = com.xnotes.core.model.StickyKind.fromId(prefs.lastStickyKind),
+                initialStyle = com.xnotes.core.model.StickyStyle.fromId(prefs.lastStickyStyle),
+                initialColor = prefs.lastStickyColor,
+                onPick = { kind, style, color ->
+                    editor.rememberStickyDefaults(kind, style, color)
+                    editor.insertStickyNote(color = color, kind = kind, style = style)
+                },
+                onDismiss = { stickyColorOpen = false },
+            )
+        }
     }
 }
 
 /**
- * The sticker library popup: a grid of saved images that insert with one tap, so a
- * recurring image never needs the gallery round trip. Stickers live on disk (see
- * [Editor.stickers]); each tile decodes its own small preview off the main thread.
+ * The shared sticker library popup for both paged notes and infinite canvases:
+ * displays lightweight built-in study stickers first, followed by the user's custom stickers.
  */
 @Composable
-private fun StickersMenu(editor: Editor, onAddStickers: () -> Unit, onDismiss: () -> Unit) {
+internal fun StickersMenu(
+    userStickers: List<java.io.File>,
+    onInsertBuiltIn: (com.xnotes.platform.BuiltInStickers.Kind) -> Unit,
+    onInsertUserSticker: (java.io.File) -> Unit,
+    onRemoveUserSticker: ((java.io.File) -> Unit)?,
+    onAddStickers: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
     val palette = LocalPalette.current
+    val builtIn = com.xnotes.platform.BuiltInStickers.all
     DropdownMenu(expanded = true, onDismissRequest = onDismiss) {
-        DropdownMenuItem(
-            text = { Text(stringResource(R.string.add_stickers)) },
-            leadingIcon = { Icon(XnotesIcons.plus, contentDescription = null, modifier = Modifier.size(18.dp)) },
-            onClick = onAddStickers,
-        )
-        if (editor.stickers.isEmpty()) {
+        MenuCaption(stringResource(R.string.stickers_builtin))
+        val builtInRows = ((builtIn.size + 3) / 4).coerceAtMost(4)
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(4),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+                .width(56.dp * 4 + 6.dp * 3)
+                .height(56.dp * builtInRows + 6.dp * (builtInRows - 1)),
+        ) {
+            items(builtIn, key = { it.id }) { kind ->
+                BuiltInStickerTile(
+                    kind = kind,
+                    onInsert = { onInsertBuiltIn(kind); onDismiss() },
+                )
+            }
+        }
+        MenuDivider()
+        MenuCaption(stringResource(R.string.stickers_custom))
+        onAddStickers?.let { add ->
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.add_stickers)) },
+                leadingIcon = { Icon(XnotesIcons.plus, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                onClick = { onDismiss(); add() },
+            )
+        }
+        if (userStickers.isEmpty()) {
             Text(
                 stringResource(R.string.no_stickers),
                 color = palette.textDim.toComposeColor(),
                 fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
         } else {
             // Both dimensions must be fixed: the menu measures its content by intrinsics, which a
             // lazy grid cannot answer (it crashes) — a fixed size short-circuits the query.
-            val rows = ((editor.stickers.size + 2) / 3).coerceAtMost(3)
+            val rows = ((userStickers.size + 2) / 3).coerceAtMost(3)
             LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -864,19 +1004,52 @@ private fun StickersMenu(editor: Editor, onAddStickers: () -> Unit, onDismiss: (
                     .width(72.dp * 3 + 6.dp * 2)
                     .height(72.dp * rows + 6.dp * (rows - 1)),
             ) {
-                items(editor.stickers, key = { it.name }) { file ->
+                items(userStickers, key = { it.name }) { file ->
                     StickerTile(
                         file = file,
-                        onInsert = { editor.insertSticker(file); onDismiss() },
-                        onRemove = { editor.removeSticker(file) },
+                        onInsert = { onInsertUserSticker(file); onDismiss() },
+                        onRemove = { onRemoveUserSticker?.invoke(file) },
                     )
                 }
             }
-            Text(
-                stringResource(R.string.stickers_hint),
-                color = palette.textDim.toComposeColor(),
-                fontSize = 11.sp,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            if (onRemoveUserSticker != null) {
+                Text(
+                    stringResource(R.string.stickers_hint),
+                    color = palette.textDim.toComposeColor(),
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BuiltInStickerTile(
+    kind: com.xnotes.platform.BuiltInStickers.Kind,
+    onInsert: () -> Unit,
+) {
+    val palette = LocalPalette.current
+    val thumbPx = with(LocalDensity.current) { 52.dp.roundToPx() }
+    val thumb by produceState<ImageBitmap?>(null, kind, thumbPx) {
+        value = withContext(Dispatchers.IO) {
+            com.xnotes.platform.BuiltInStickers.getOrRenderPreview(kind, thumbPx).asImageBitmap()
+        }
+    }
+    Box(
+        modifier = Modifier
+            .size(56.dp)
+            .clip(MaterialTheme.shapes.small)
+            .border(1.dp, palette.border.toComposeColor(), MaterialTheme.shapes.small)
+            .clickable(onClick = onInsert),
+        contentAlignment = Alignment.Center,
+    ) {
+        thumb?.let {
+            Image(
+                bitmap = it,
+                contentDescription = stringResource(R.string.sticker),
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize().padding(4.dp),
             )
         }
     }

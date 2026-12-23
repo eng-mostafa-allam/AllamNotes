@@ -130,6 +130,24 @@ data class Preferences(
     val pdfHeadingBookmarks: Boolean = true,
     /** The View menu's autoscroll speed in tenths of a paper millimetre per second; autoscroll itself always starts off. */
     val autoScrollSpeed: Int = AUTOSCROLL_DEFAULT,
+    /** User-supplied BYOK OpenAI-compatible API configurations for manual AI Folder Auto-Organize (local-only). */
+    val aiApiConfigs: List<AiApiConfig> = emptyList(),
+    /** Execution mode for AI Folder Auto-Organize: Primary + Auto-Fallback or 2-Model Review. */
+    val aiExecutionMode: AiExecutionMode = AiExecutionMode.FALLBACK,
+    /** Last chosen AI Study output kind ("summary" | "mind_map" | "both") so user choice persists (Item 8). */
+    val lastStudyOutputKind: String = "summary",
+    /** Last chosen AI Study save format for Summaries ("pdf" | "xnote") so user choice persists (Item 24). */
+    val lastStudySaveFormat: String = "pdf",
+    /** Last chosen AI Mind Map save format ("xcanvas" | "xnote" | "pdf") independent of Summary (Items 1 & 24 Phase 2). */
+    val lastMindMapSaveFormat: String = "xcanvas",
+    /** When true, AI Markdown extraction & Study generation start minimized as a floating pill (Item 26). */
+    val aiStartInBackground: Boolean = false,
+    /** Last selected Quick Ask AI preset chip ("translate_ar" | "explain" | "solve" | "extract") (Item 29). */
+    val lastQuickAskAction: String = "translate_ar",
+    /** Last selected Sticky Note kind ("foldable" | "fixed"), style, and colour. */
+    val lastStickyKind: String = com.xnotes.core.model.StickyKind.FOLDABLE.id,
+    val lastStickyStyle: String = com.xnotes.core.model.StickyStyle.CLASSIC.id,
+    val lastStickyColor: Rgba = com.xnotes.core.model.StickyNoteItem.DEFAULT_COLOR,
 ) {
     /**
      * A new note's page size in document pixels. A named size is laid out under
@@ -222,6 +240,16 @@ data class Preferences(
         .put("show_extensions", showExtensions)
         .put("pdf_heading_bookmarks", pdfHeadingBookmarks)
         .put("autoscroll_speed", autoScrollSpeed)
+        .put("ai_api_configs", AiApiConfig.listToJson(aiApiConfigs))
+        .put("ai_execution_mode", aiExecutionMode.id)
+        .put("last_study_output_kind", lastStudyOutputKind)
+        .put("last_study_save_format", lastStudySaveFormat)
+        .put("last_mindmap_save_format", lastMindMapSaveFormat)
+        .put("ai_start_in_background", aiStartInBackground)
+        .put("last_quick_ask_action", lastQuickAskAction)
+        .put("last_sticky_kind", lastStickyKind)
+        .put("last_sticky_style", lastStickyStyle)
+        .put("last_sticky_color", Rgba.toHex(lastStickyColor))
 
     companion object {
         /** The accent a two-tone setting saved without a seed of its own has always loaded as. */
@@ -363,6 +391,21 @@ data class Preferences(
                 showExtensions = o.optBoolean("show_extensions", false),
                 pdfHeadingBookmarks = o.optBoolean("pdf_heading_bookmarks", true),
                 autoScrollSpeed = o.optInt("autoscroll_speed", AUTOSCROLL_DEFAULT).coerceIn(AUTOSCROLL_MIN, AUTOSCROLL_MAX),
+                aiApiConfigs = AiApiConfig.listFromJson(o.optJSONArray("ai_api_configs")),
+                aiExecutionMode = AiExecutionMode.fromId(o.optString("ai_execution_mode")),
+                lastStudyOutputKind = o.optString("last_study_output_kind", "summary")
+                    .let { if (it == "summary" || it == "mind_map" || it == "both") it else "summary" },
+                lastStudySaveFormat = o.optString("last_study_save_format", "pdf")
+                    .let { if (it == "xnote" || it == "pdf") it else "pdf" },
+                lastMindMapSaveFormat = o.optString("last_mindmap_save_format", "xcanvas")
+                    .let { if (it == "xcanvas" || it == "xnote" || it == "pdf") it else "xcanvas" },
+                aiStartInBackground = o.optBoolean("ai_start_in_background", false),
+                lastQuickAskAction = o.optString("last_quick_ask_action", "translate_ar")
+                    .let { if (it == "translate_ar" || it == "explain" || it == "solve" || it == "extract") it else "translate_ar" },
+                lastStickyKind = com.xnotes.core.model.StickyKind.fromId(o.optString("last_sticky_kind")).id,
+                lastStickyStyle = com.xnotes.core.model.StickyStyle.fromId(o.optString("last_sticky_style")).id,
+                lastStickyColor = Rgba.fromHex(o.optString("last_sticky_color"))
+                    ?: com.xnotes.core.model.StickyNoteItem.DEFAULT_COLOR,
             )
         }
     }

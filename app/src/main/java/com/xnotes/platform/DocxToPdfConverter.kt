@@ -47,6 +47,8 @@ object DocxToPdfConverter {
     private const val CONTENT_W = PAGE_W - MARGIN_X * 2f
     private const val DEFAULT_TEXT_PT = 11.5f
     private const val MAX_IMAGE_DIM = 1200
+    private const val MAX_SINGLE_IMAGE_BYTES = 6 * 1024 * 1024
+    private const val MAX_TOTAL_MEDIA_BYTES = 24 * 1024 * 1024
 
     private sealed class Block {
         data class Paragraph(
@@ -84,8 +86,9 @@ object DocxToPdfConverter {
         var documentXml: ByteArray? = null
         var relsXml: ByteArray? = null
         val mediaBytes = HashMap<String, ByteArray>()
+        var totalMediaBytes = 0
 
-        // Stream only the needed parts out of the .docx ZIP archive.
+        // Stream only the needed parts out of the .docx ZIP archive with strict RAM caps.
         ZipInputStream(docxInput).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
@@ -96,9 +99,14 @@ object DocxToPdfConverter {
                     lower == "word/document.xml" -> documentXml = zis.readBytes()
                     lower == "word/_rels/document.xml.rels" -> relsXml = zis.readBytes()
                     lower.startsWith("word/media/") && !entry.isDirectory -> {
-                        val bytes = zis.readBytes()
-                        if (bytes.size <= 12 * 1024 * 1024) {
-                            mediaBytes[lower.removePrefix("word/")] = bytes
+                        val remaining = MAX_TOTAL_MEDIA_BYTES - totalMediaBytes
+                        val limit = min(MAX_SINGLE_IMAGE_BYTES, remaining)
+                        if (limit > 0) {
+                            val bytes = readBounded(zis, limit)
+                            if (bytes != null) {
+                                mediaBytes[lower.removePrefix("word/")] = bytes
+                                totalMediaBytes += bytes.size
+                            }
                         }
                     }
                 }
@@ -150,7 +158,7 @@ object DocxToPdfConverter {
             if (ev == XmlPullParser.START_TAG) {
                 when (localName(parser.name)) {
                     "p" -> parseParagraphInto(parser, rels, blocks)
-                    "tbl" -> parseTable(parser, rels)?.let { blocks.add(it) }
+                    "tbl" -> parseTableInto(parser, rels, blocks)
                 }
             }
             ev = parser.next()
@@ -172,19 +180,28 @@ object DocxToPdfConverter {
         return blocks
     }
 
-    private fun parseTable(parser: XmlPullParser, rels: Map<String, String>): Block.TableBlock? {
+    private fun parseTableInto(
+        parser: XmlPullParser,
+        rels: Map<String, String>,
+        out: MutableList<Block>,
+    ) {
         val rows = ArrayList<List<Block.Paragraph>>()
+        val cellImages = ArrayList<Block.ImageBlock>()
         var currentRow: ArrayList<Block.Paragraph>? = null
         var inCell = false
         var cellBlocks: ArrayList<Block>? = null
         val startDepth = parser.depth
+        val rowDepth = startDepth + 1
+        val cellDepth = startDepth + 2
         var ev = parser.next()
         while (ev != XmlPullParser.END_DOCUMENT) {
             if (ev == XmlPullParser.END_TAG && parser.depth == startDepth && localName(parser.name) == "tbl") break
             if (ev == XmlPullParser.START_TAG) {
                 when (localName(parser.name)) {
-                    "tr" -> currentRow = ArrayList()
-                    "tc" -> {
+                    "tr" -> if (parser.depth == rowDepth) {
+                        currentRow = ArrayList()
+                    }
+                    "tc" -> if (parser.depth == cellDepth) {
                         inCell = true
                         cellBlocks = ArrayList()
                     }
@@ -194,9 +211,11 @@ object DocxToPdfConverter {
                 }
             } else if (ev == XmlPullParser.END_TAG) {
                 when (localName(parser.name)) {
-                    "tc" -> {
+                    "tc" -> if (parser.depth == cellDepth) {
                         inCell = false
-                        val paras = cellBlocks.orEmpty().filterIsInstance<Block.Paragraph>()
+                        val allCellBlocks = cellBlocks.orEmpty()
+                        val paras = allCellBlocks.filterIsInstance<Block.Paragraph>()
+                        cellImages.addAll(allCellBlocks.filterIsInstance<Block.ImageBlock>())
                         val merged = SpannableStringBuilder()
                         var rtl = false
                         var align = Layout.Alignment.ALIGN_NORMAL
@@ -220,7 +239,7 @@ object DocxToPdfConverter {
                         )
                         cellBlocks = null
                     }
-                    "tr" -> {
+                    "tr" -> if (parser.depth == rowDepth) {
                         if (!currentRow.isNullOrEmpty()) rows.add(currentRow)
                         currentRow = null
                     }
@@ -228,7 +247,8 @@ object DocxToPdfConverter {
             }
             ev = parser.next()
         }
-        return if (rows.isEmpty()) null else Block.TableBlock(rows)
+        if (rows.isNotEmpty()) out.add(Block.TableBlock(rows))
+        out.addAll(cellImages)
     }
 
     private fun parseParagraphInto(
@@ -238,7 +258,7 @@ object DocxToPdfConverter {
     ) {
         val startDepth = parser.depth
         val ssb = SpannableStringBuilder()
-        var align = Layout.Alignment.ALIGN_NORMAL
+        var jcVal: String? = null
         var rtl = false
         var headingLevel = 0
         var isListItem = false
@@ -274,11 +294,7 @@ object DocxToPdfConverter {
                             }
                         }
                         "jc" -> {
-                            align = when (attr(parser, "val")?.lowercase()) {
-                                "center" -> Layout.Alignment.ALIGN_CENTER
-                                "right", "end" -> Layout.Alignment.ALIGN_OPPOSITE
-                                else -> Layout.Alignment.ALIGN_NORMAL
-                            }
+                            jcVal = attr(parser, "val")?.lowercase()
                         }
                         "bidi" -> {
                             val v = attr(parser, "val")?.lowercase()
@@ -374,6 +390,16 @@ object DocxToPdfConverter {
 
         // Detect Arabic/RTL automatically if paragraph has Arabic script and no explicit bidi tag.
         if (!rtl && containsRtlChars(ssb)) rtl = true
+
+        // Resolve OOXML justification AFTER rtl is finalized (in StaticLayout RTL, NORMAL=right, OPPOSITE=left).
+        val align = when (jcVal) {
+            "center" -> Layout.Alignment.ALIGN_CENTER
+            "right" -> if (rtl) Layout.Alignment.ALIGN_NORMAL else Layout.Alignment.ALIGN_OPPOSITE
+            "left" -> if (rtl) Layout.Alignment.ALIGN_OPPOSITE else Layout.Alignment.ALIGN_NORMAL
+            "end" -> Layout.Alignment.ALIGN_OPPOSITE
+            "start" -> Layout.Alignment.ALIGN_NORMAL
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
 
         if (headingLevel > 0 && ssb.isNotEmpty()) {
             val hSize = when (headingLevel) {
@@ -534,8 +560,10 @@ object DocxToPdfConverter {
                         val layouts = row.map { cell ->
                             buildStaticLayout(cell.text, basePaint, textW, cell.align, cell.rtl)
                         }
-                        val rowH = max(18f, (layouts.maxOfOrNull { it.height } ?: 0).toFloat() + cellPad * 2f)
-                        ensureSpace(rowH)
+                        val rawRowH = max(18f, (layouts.maxOfOrNull { it.height } ?: 0).toFloat() + cellPad * 2f)
+                        ensureSpace(rawRowH)
+                        val maxAvailH = max(24f, PAGE_H - MARGIN_BOTTOM - y)
+                        val rowH = min(rawRowH, maxAvailH)
                         val c = canvas!!
                         for (ci in 0 until cols) {
                             val left = MARGIN_X + ci * colW
@@ -584,6 +612,20 @@ object DocxToPdfConverter {
             inPreferredConfig = Bitmap.Config.RGB_565
         }
         return runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) }.getOrNull()
+    }
+
+    private fun readBounded(input: InputStream, maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n <= 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     private fun containsRtlChars(cs: CharSequence): Boolean {

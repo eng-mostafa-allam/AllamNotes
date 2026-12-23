@@ -8,6 +8,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConnectorEditTest {
@@ -74,5 +75,77 @@ class ConnectorEditTest {
         ConnectorEdit.grab(c, Pt(200.0, 0.0), 10.0)!!.drag(Pt(250.0, 20.0), emptyList(), 10.0, 16.0)
         assertEquals(listOf(Pt(100.0, 50.0)), c.waypoints)
         assertEquals(Pt(250.0, 20.0), c.end.at)
+    }
+
+    @Test fun draggingGluedConnectorBodyBendsRouteAndKeepsBothEndsGlued() {
+        val a = rect(0.0, 0.0, 100.0, 60.0)
+        val b = rect(300.0, 140.0, 400.0, 200.0)
+
+        // 1. Orthogonal ROUNDED connector with 1 middle coord -> grabs SEGMENT and keeps both ends glued
+        val rounded = ConnectorItem(
+            Routing.ROUNDED,
+            ConnectorEnd(Pt(100.0, 30.0), a, 5),
+            ConnectorEnd(Pt(300.0, 170.0), b, 7),
+            ink,
+        ).apply { elbow = Elbow(Axis.H, doubleArrayOf(200.0)) }
+
+        val segEdit = ConnectorEdit.grabOrBend(rounded, Pt(130.0, 30.0), reach = 8.0)!!
+        assertEquals(ConnectorEdit.Grab.SEGMENT, segEdit.grab)
+        segEdit.drag(Pt(240.0, 90.0), listOf(a, b), 8.0, 16.0)
+        assertTrue("start must remain glued", rounded.start.glued)
+        assertTrue("end must remain glued", rounded.end.glued)
+        assertSame(a, rounded.start.target)
+        assertSame(b, rounded.end.target)
+        assertArrayEquals(doubleArrayOf(240.0), rounded.elbow.coords, 1e-6)
+
+        // 2. Single-bend L-elbow (0 middle coords) -> introduces a jog while keeping both ends glued
+        val lElbow = ConnectorItem(
+            Routing.ELBOW,
+            ConnectorEnd(Pt(100.0, 30.0), a, 5),
+            ConnectorEnd(Pt(350.0, 140.0), b, 4),
+            ink,
+        ).apply { elbow = Elbow(Axis.H, doubleArrayOf()) }
+        val lEdit = ConnectorEdit.grabBody(lElbow, Pt(220.0, 30.0))
+        assertEquals(ConnectorEdit.Grab.SEGMENT, lEdit.grab)
+        lEdit.drag(Pt(210.0, 95.0), listOf(a, b), 8.0, 16.0)
+        assertTrue(lElbow.start.glued && lElbow.end.glued)
+        assertEquals(2, lElbow.elbow.coords.size)
+
+        // 3. CURVED glued connector (orthogonal-guided) -> bends elbow while keeping both ends glued
+        val curved = ConnectorItem(
+            Routing.CURVED,
+            ConnectorEnd(Pt(100.0, 30.0), a, 5),
+            ConnectorEnd(Pt(300.0, 170.0), b, 7),
+            ink,
+        ).apply { elbow = Elbow(Axis.H, doubleArrayOf(200.0)) }
+        val curveEdit = ConnectorEdit.grabOrBend(curved, Pt(170.0, 80.0), reach = 8.0)!!
+        assertEquals(ConnectorEdit.Grab.SEGMENT, curveEdit.grab)
+        curveEdit.drag(Pt(250.0, 110.0), listOf(a, b), 8.0, 16.0)
+        assertTrue(curved.start.glued && curved.end.glued)
+        assertSame(a, curved.start.target)
+        assertSame(b, curved.end.target)
+        assertArrayEquals(doubleArrayOf(250.0), curved.elbow.coords, 1e-6)
+
+        // 4. STRAIGHT glued connector -> dragging wire body inserts a waypoint while keeping both ends glued
+        val straight = ConnectorItem(
+            Routing.STRAIGHT,
+            ConnectorEnd(Pt(100.0, 30.0), a, 5),
+            ConnectorEnd(Pt(300.0, 170.0), b, 7),
+            ink,
+        )
+        val straightEdit = ConnectorEdit.grabOrBend(straight, Pt(170.0, 80.0), reach = 8.0)!!
+        assertEquals(ConnectorEdit.Grab.MIDPOINT, straightEdit.grab)
+        straightEdit.drag(Pt(190.0, 140.0), listOf(a, b), 8.0, 16.0)
+        assertTrue(straight.start.glued && straight.end.glued)
+        assertSame(a, straight.start.target)
+        assertSame(b, straight.end.target)
+        assertEquals(listOf(Pt(190.0, 140.0)), straight.waypoints)
+
+        // 5. Only dragging Grab.START or Grab.END detaches/re-glues an endpoint
+        val endEdit = ConnectorEdit.grabOrBend(rounded, Pt(300.0, 170.0), reach = 8.0)!!
+        assertEquals(ConnectorEdit.Grab.END, endEdit.grab)
+        endEdit.drag(Pt(250.0, 260.0), listOf(a, b), 8.0, 16.0)
+        assertNull("dragging endpoint dot detaches that end when dropped in empty space", rounded.end.target)
+        assertSame("other end stays glued", a, rounded.start.target)
     }
 }

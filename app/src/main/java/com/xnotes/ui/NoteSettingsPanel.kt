@@ -92,6 +92,10 @@ internal fun NoteSettingsButton(
     fullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
     onImportTemplate: () -> Unit,
+    onExportMarkdown: (() -> Unit)? = null,
+    onExportPdf: (() -> Unit)? = null,
+    onAiStudy: (() -> Unit)? = null,
+    onAiVisualMargin: (() -> Unit)? = null,
     onOpenChange: (Boolean) -> Unit = {},
 ) {
     var open by remember { mutableStateOf(false) }
@@ -107,7 +111,7 @@ internal fun NoteSettingsButton(
         onDispose { if (open) onOpenChange(false) }
     }
     SettingsButton(open, ::show, pinned) {
-        NotePanel(editor, fullscreen, onToggleFullscreen, onImportTemplate, onPage = { pinned = it == NotePage.MARGINS }) { show(false) }
+        NotePanel(editor, fullscreen, onToggleFullscreen, onImportTemplate, onExportMarkdown, onExportPdf, onAiStudy, onAiVisualMargin, onPage = { pinned = it == NotePage.MARGINS }) { show(false) }
     }
 }
 
@@ -117,6 +121,10 @@ private fun NotePanel(
     fullscreen: Boolean,
     onToggleFullscreen: () -> Unit,
     onImportTemplate: () -> Unit,
+    onExportMarkdown: (() -> Unit)?,
+    onExportPdf: (() -> Unit)?,
+    onAiStudy: (() -> Unit)?,
+    onAiVisualMargin: (() -> Unit)?,
     onPage: (NotePage) -> Unit,
     close: () -> Unit,
 ) {
@@ -133,7 +141,7 @@ private fun NotePanel(
     }
     PanelPages(page, { it.depth }) { p ->
         when (p) {
-            NotePage.HOME -> HomePage(editor, fullscreen, onToggleFullscreen, ::go, close)
+            NotePage.HOME -> HomePage(editor, fullscreen, onToggleFullscreen, onExportMarkdown, onExportPdf, onAiStudy, onAiVisualMargin, ::go, close)
             NotePage.STYLES -> StylesPage(editor, styles, onImportTemplate, onBack = { page = NotePage.HOME }, onCustomize = { page = NotePage.CUSTOMIZE })
             NotePage.CUSTOMIZE -> CustomizePage(editor, styles) { page = NotePage.STYLES }
             NotePage.MARGINS -> MarginsPage(editor, margins) { page = NotePage.HOME }
@@ -147,7 +155,17 @@ private fun NotePanel(
 // Front page
 
 @Composable
-private fun ColumnScope.HomePage(editor: Editor, fullscreen: Boolean, onToggleFullscreen: () -> Unit, go: (NotePage) -> Unit, close: () -> Unit) {
+private fun ColumnScope.HomePage(
+    editor: Editor,
+    fullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onExportMarkdown: (() -> Unit)?,
+    onExportPdf: (() -> Unit)?,
+    onAiStudy: (() -> Unit)?,
+    onAiVisualMargin: (() -> Unit)?,
+    go: (NotePage) -> Unit,
+    close: () -> Unit,
+) {
     val vs = editor.viewSettings
     PageCard(editor)
     PanelGap()
@@ -209,6 +227,46 @@ private fun ColumnScope.HomePage(editor: Editor, fullscreen: Boolean, onToggleFu
             CardDivider(60.dp)
         }
         NavRow(stringResource(R.string.title_view), viewSubtitle(editor), onClick = { go(NotePage.VIEW) }) { ViewPreview(vs.mode) }
+        if (onExportPdf != null) {
+            CardDivider(60.dp)
+            NavRow(
+                stringResource(R.string.export_pdf),
+                "PDF",
+                onClick = { close(); onExportPdf() },
+            ) {
+                Icon(XnotesIcons.pdfFile, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(20.dp))
+            }
+        }
+        if (onExportMarkdown != null) {
+            CardDivider(60.dp)
+            NavRow(
+                stringResource(R.string.md_export_action),
+                stringResource(R.string.md_mode_hybrid_title),
+                onClick = { close(); onExportMarkdown() },
+            ) {
+                Icon(XnotesIcons.exportDoc, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(20.dp))
+            }
+        }
+        if (onAiStudy != null) {
+            CardDivider(60.dp)
+            NavRow(
+                stringResource(R.string.study_action),
+                stringResource(R.string.study_output_both),
+                onClick = { close(); onAiStudy() },
+            ) {
+                Icon(XnotesIcons.sparkles, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(20.dp))
+            }
+        }
+        if (onAiVisualMargin != null && !editor.readOnly) {
+            CardDivider(60.dp)
+            NavRow(
+                stringResource(R.string.margin_action),
+                stringResource(R.string.margin_action_subtitle),
+                onClick = { close(); onAiVisualMargin() },
+            ) {
+                Icon(XnotesIcons.visualMargin, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(20.dp))
+            }
+        }
     }
 }
 

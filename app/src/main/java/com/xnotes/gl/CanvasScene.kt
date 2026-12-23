@@ -13,6 +13,8 @@ import com.xnotes.core.infinite.MeshPart
 import com.xnotes.core.model.CanvasItem
 import com.xnotes.core.model.ImageItem
 import com.xnotes.core.model.Rgba
+import com.xnotes.core.model.StickyNoteItem
+import com.xnotes.core.model.TextItem
 import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.floor
@@ -60,6 +62,12 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
         var z: Int,
         /** Set for a placed image, which is drawn as a texture rather than as coloured triangles. */
         val image: ImageItem? = null,
+        /** Set for a [TextItem], rasterized into a cached premultiplied quad texture. */
+        val text: TextItem? = null,
+        /** Paper/palette theme revision when [text] was pushed. */
+        val textThemeVersion: Int = 0,
+        /** Set for a [StickyNoteItem], rasterized into a cached premultiplied quad texture. */
+        val sticky: StickyNoteItem? = null,
     )
 
     /** An edit handed over from the main thread. */
@@ -76,6 +84,11 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
              * can fall between them and show one blank frame where the stroke should be.
              */
             val clearsWet: Boolean = false,
+            /** Non-null for a [TextItem] card drawn via cached textured quad. */
+            val text: TextItem? = null,
+            val textThemeVersion: Int = 0,
+            /** Non-null for a [StickyNoteItem] drawn via cached textured quad. */
+            val sticky: StickyNoteItem? = null,
         ) : Edit()
 
         /**
@@ -170,6 +183,10 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
     @Volatile
     var fade: com.xnotes.core.audio.InkFade? = null
 
+    /** Text box currently open in the Compose text overlay; skipped by GL until editing commits. */
+    @Volatile
+    var hiddenTextItem: TextItem? = null
+
     /** Told on the render thread when committed items start or stop being left out for memory. */
     var onOutOfMemory: ((Boolean) -> Unit)? = null
     private var reportedOutOfMemory = false
@@ -207,7 +224,17 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
 
     /** File a placed image. It carries no geometry: the renderer draws it as a textured quad. */
     fun upsertImage(item: ImageItem, bounds: Rect) {
-        post(Edit.Upsert(item, emptyList(), bounds, item, false))
+        post(Edit.Upsert(item, emptyList(), bounds, image = item, clearsWet = false))
+    }
+
+    /** File a [TextItem] card. Drawn as a cached textured quad respecting exact document Z-order. */
+    fun upsertText(item: TextItem, bounds: Rect, themeVersion: Int) {
+        post(Edit.Upsert(item, emptyList(), bounds, image = null, clearsWet = false, text = item, textThemeVersion = themeVersion))
+    }
+
+    /** File a [StickyNoteItem]. Drawn as a cached textured quad respecting exact document Z-order. */
+    fun upsertSticky(item: StickyNoteItem, bounds: Rect) {
+        post(Edit.Upsert(item, emptyList(), bounds, image = null, clearsWet = false, sticky = item))
     }
 
     fun remove(item: CanvasItem) {
@@ -368,6 +395,28 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
                 store.bindAttributes(program)
                 continue
             }
+            if (record.text != null) {
+                flushRun(runStart, runCount)
+                runStart = -1
+                runCount = 0
+                if (record.text !== hiddenTextItem) {
+                    drawTextItem(record.text, record.textThemeVersion, frame, alpha = if (faded) com.xnotes.core.audio.InkFade.ALPHA else 1.0)
+                    rebind(program, frame, camChunkX, camChunkY)
+                    store.bindForDraw(contextGen)
+                    store.bindAttributes(program)
+                }
+                continue
+            }
+            if (record.sticky != null) {
+                flushRun(runStart, runCount)
+                runStart = -1
+                runCount = 0
+                drawStickyItem(record.sticky, frame, alpha = if (faded) com.xnotes.core.audio.InkFade.ALPHA else 1.0)
+                rebind(program, frame, camChunkX, camChunkY)
+                store.bindForDraw(contextGen)
+                store.bindAttributes(program)
+                continue
+            }
             if (faded) {
                 flushRun(runStart, runCount)
                 runStart = -1
@@ -491,6 +540,22 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
             if (!bounds.intersects(view)) continue
             if (record.image != null) {
                 drawImage(record, record.image, frame, liftAt)
+                applyView(program, frame, camChunkX, camChunkY, liftAt)
+                store.bindForDraw(contextGen)
+                store.bindAttributes(program)
+                continue
+            }
+            if (record.text != null) {
+                if (record.text !== hiddenTextItem) {
+                    drawTextItem(record.text, record.textThemeVersion, frame, lift = liftAt)
+                    applyView(program, frame, camChunkX, camChunkY, liftAt)
+                    store.bindForDraw(contextGen)
+                    store.bindAttributes(program)
+                }
+                continue
+            }
+            if (record.sticky != null) {
+                drawStickyItem(record.sticky, frame, lift = liftAt)
                 applyView(program, frame, camChunkX, camChunkY, liftAt)
                 store.bindForDraw(contextGen)
                 store.bindAttributes(program)
@@ -712,6 +777,77 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
             corners[2 * i + 1] = (1.0 - dy / frame.heightPx * 2.0).toFloat()
         }
         shader.draw(corners, texture, image.orientation / 90, alpha, image.part)
+        lastDrawCalls++
+    }
+
+    /**
+     * Draws a [TextItem] card via [ImageShader] backed by a premultiplied [TextureCache] entry.
+     * Supports live dragging via [lift] translation with zero texture re-rasterization on move.
+     */
+    private fun drawTextItem(
+        item: TextItem,
+        themeVersion: Int,
+        frame: FrameState,
+        lift: LiftTransform = LiftTransform.NONE,
+        alpha: Double = 1.0,
+    ) {
+        val shader = imageShader ?: return
+        val localBounds = TextureCache.textLocalPaintBounds(item.content, item.box)
+        val rect = localBounds.translate(item.pos.x + lift.dx, item.pos.y + lift.dy)
+        val onScreenEdge = (maxOf(rect.w, rect.h) * frame.zoom).toInt().coerceAtLeast(1)
+        val texture = textures.textureForText(item, onScreenEdge, themeVersion, decodeOn)
+        if (texture == 0) return
+        val corners = FloatArray(8)
+        val xs = doubleArrayOf(rect.left, rect.right, rect.left, rect.right)
+        val ys = doubleArrayOf(rect.top, rect.top, rect.bottom, rect.bottom)
+        for (i in 0 until 4) {
+            val dx = (xs[i] - frame.scrollX) * frame.zoom
+            val dy = (ys[i] - frame.scrollY) * frame.zoom
+            corners[2 * i] = (dx / frame.widthPx * 2.0 - 1.0).toFloat()
+            corners[2 * i + 1] = (1.0 - dy / frame.heightPx * 2.0).toFloat()
+        }
+        shader.draw(corners, texture, rotationSteps = 0, alpha = alpha, part = null, premultiplied = true)
+        lastDrawCalls++
+    }
+
+    /** Transient 150ms fold/unfold quad override for a [StickyNoteItem] (pure GPU quad lerp, zero re-raster). */
+    @Volatile
+    private var stickyAnimItem: StickyNoteItem? = null
+
+    @Volatile
+    private var stickyAnimRect: Rect? = null
+
+    fun setStickyTransition(item: StickyNoteItem?, rect: Rect?) {
+        stickyAnimItem = item
+        stickyAnimRect = rect
+    }
+
+    /** Draws a [StickyNoteItem] via [ImageShader] backed by a premultiplied [TextureCache] entry. */
+    private fun drawStickyItem(
+        item: StickyNoteItem,
+        frame: FrameState,
+        lift: LiftTransform = LiftTransform.NONE,
+        alpha: Double = 1.0,
+    ) {
+        val shader = imageShader ?: return
+        val basePb = if (item === stickyAnimItem) stickyAnimRect ?: item.paintBounds() else item.paintBounds()
+        // Subtle tactile lift-off offset while actively dragging the sticky note
+        val lifted = lift !== LiftTransform.NONE && (lift.dx != 0.0 || lift.dy != 0.0)
+        val liftNudge = if (lifted) -2.0 / frame.zoom.coerceAtLeast(0.1) else 0.0
+        val rect = basePb.translate(lift.dx + liftNudge, lift.dy + liftNudge)
+        val onScreenEdge = (maxOf(rect.w, rect.h) * frame.zoom * 1.15).toInt().coerceAtLeast(1)
+        val texture = textures.textureForSticky(item, onScreenEdge, decodeOn)
+        if (texture == 0) return
+        val corners = FloatArray(8)
+        val xs = doubleArrayOf(rect.left, rect.right, rect.left, rect.right)
+        val ys = doubleArrayOf(rect.top, rect.top, rect.bottom, rect.bottom)
+        for (i in 0 until 4) {
+            val dx = (xs[i] - frame.scrollX) * frame.zoom
+            val dy = (ys[i] - frame.scrollY) * frame.zoom
+            corners[2 * i] = (dx / frame.widthPx * 2.0 - 1.0).toFloat()
+            corners[2 * i + 1] = (1.0 - dy / frame.heightPx * 2.0).toFloat()
+        }
+        shader.draw(corners, texture, rotationSteps = 0, alpha = alpha, part = null, premultiplied = true)
         lastDrawCalls++
     }
 
@@ -1074,8 +1210,8 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
             val slice = store.put(part.mesh, baked) ?: continue
             parts.add(Part(slice, part.pass, part.color.withAlpha(255), part.color.a / 255.0, part.glow, part.covers))
         }
-        if (parts.isEmpty() && edit.image == null) return
-        val record = Record(edit.item, parts, edit.bounds, previousZ ?: nextZ++, edit.image)
+        if (parts.isEmpty() && edit.image == null && edit.text == null && edit.sticky == null) return
+        val record = Record(edit.item, parts, edit.bounds, previousZ ?: nextZ++, edit.image, edit.text, edit.textThemeVersion, edit.sticky)
         records[edit.item] = record
         fileRecord(record)
     }
@@ -1150,6 +1286,8 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
         val record = records.remove(item) ?: return
         unfileRecord(record)
         for (part in record.parts) store.free(part.slice)
+        record.text?.let { textures.evictText(it) }
+        record.sticky?.let { textures.evictSticky(it) }
     }
 
     private fun applyOrder(items: List<CanvasItem>) {
@@ -1165,6 +1303,7 @@ class CanvasScene(private val store: GeometryStore = GeometryStore()) : GlScene 
         buckets.clear()
         oversized.clear()
         store.clear()
+        textures.clearTexts()
     }
 
     // --- culling ---

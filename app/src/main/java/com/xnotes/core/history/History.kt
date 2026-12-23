@@ -15,19 +15,26 @@ class History(private val limit: Int = DEFAULT_LIMIT) {
     private val undoStack = ArrayDeque<Command>()
     private val redoStack = ArrayDeque<Command>()
 
-    val canUndo: Boolean get() = undoStack.isNotEmpty()
-    val canRedo: Boolean get() = redoStack.isNotEmpty()
+    /**
+     * When set (same-file side-by-side mirror pane), all history reads and mutations delegate
+     * directly to the primary pane's [History] for unified Undo/Redo across both panes.
+     */
+    var delegate: History? = null
+
+    val canUndo: Boolean get() = delegate?.canUndo ?: undoStack.isNotEmpty()
+    val canRedo: Boolean get() = delegate?.canRedo ?: redoStack.isNotEmpty()
 
     /** The command the next [undo]/[redo] would apply, so a caller can read what it is about to
      *  disturb (see [Command.touched]) before and after the swap. */
-    val nextUndo: Command? get() = undoStack.lastOrNull()
-    val nextRedo: Command? get() = redoStack.lastOrNull()
+    val nextUndo: Command? get() = delegate?.nextUndo ?: undoStack.lastOrNull()
+    val nextRedo: Command? get() = delegate?.nextRedo ?: redoStack.lastOrNull()
 
     /** Told of every new edit as it is recorded; never of an undo or a redo. */
     var onPush: ((Command) -> Unit)? = null
 
     /** Record an already-applied edit and invalidate any redo branch. */
     fun push(command: Command) {
+        delegate?.let { it.push(command); return }
         onPush?.invoke(command)
         undoStack.addLast(command)
         while (undoStack.size > limit) undoStack.removeFirst() // the oldest edit becomes unreachable
@@ -35,12 +42,14 @@ class History(private val limit: Int = DEFAULT_LIMIT) {
     }
 
     fun undo() {
+        delegate?.let { it.undo(); return }
         val command = undoStack.removeLastOrNull() ?: return
         command.undo()
         redoStack.addLast(command)
     }
 
     fun redo() {
+        delegate?.let { it.redo(); return }
         val command = redoStack.removeLastOrNull() ?: return
         command.redo()
         undoStack.addLast(command)
@@ -52,6 +61,7 @@ class History(private val limit: Int = DEFAULT_LIMIT) {
      * Whatever could be redone goes too, since it was recorded against what these were.
      */
     fun takeLastWhile(mine: (Command) -> Boolean): List<Command> {
+        delegate?.let { return it.takeLastWhile(mine) }
         val out = ArrayDeque<Command>()
         while (undoStack.isNotEmpty() && mine(undoStack.last())) out.addFirst(undoStack.removeLast())
         if (out.isNotEmpty()) redoStack.clear()
@@ -59,6 +69,10 @@ class History(private val limit: Int = DEFAULT_LIMIT) {
     }
 
     fun clear() {
+        if (delegate != null) {
+            delegate?.clear()
+            return
+        }
         undoStack.clear()
         redoStack.clear()
     }

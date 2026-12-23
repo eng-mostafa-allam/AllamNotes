@@ -172,6 +172,16 @@ class TextItem(
     }
 
     /**
+     * Rebinds the theme auto-text colour provider (e.g. when a canvas's paper differs from the global
+     * editor palette or when exporting/rendering thumbnails) and reflows if the resolved colour changed.
+     */
+    fun bindAutoColor(provider: () -> Rgba?) {
+        layout.autoColor = provider
+        val desired = flow.defaultColor ?: provider() ?: DEFAULT_COLOR
+        if (content.frame.defaultColor != desired) reflow()
+    }
+
+    /**
      * [reflow] after an edit of the text: a box hugging its text grows away from the edge its
      * first line is aligned to, so a centred label stays centred where it was put.
      */
@@ -234,7 +244,21 @@ class TextItem(
     private fun paintFrame(r: Renderer) {
         val s = box
         if (!s.visible) return
-        val b = bounds()
+        paintFrameRect(r, bounds(), s)
+    }
+
+    /**
+     * Thread-safe snapshot painter relative to `(0, 0)` (text top-left), used by the GL canvas
+     * texture rasterizer on background decode threads so it never races live `pos` drags or edits.
+     */
+    fun paintSnapshotAtOrigin(r: Renderer, c: BoxContent, style: BoxStyle) {
+        if (style.visible) {
+            paintFrameRect(r, Rect(-PAD_X, -PAD_Y, c.w + 2 * PAD_X, c.h + 2 * PAD_Y), style)
+        }
+        FlowPainter.paintPage(r, c.frame, 0, Rect(0.0, 0.0, c.w, c.h), marks = false)
+    }
+
+    private fun paintFrameRect(r: Renderer, b: Rect, s: BoxStyle) {
         val corner = s.corner.coerceIn(0.0, minOf(b.w, b.h) / 2.0)
         if (corner <= 0.0) {
             s.fill?.let { r.fillRect(b, it) }
@@ -390,6 +414,20 @@ class TextItem(
             arc(b.left + radius, b.top + radius, PI)
             return out
         }
+    }
+}
+
+/** Contrasting base text colour for [paper] (near-white on dark paper, near-black on light paper). */
+fun autoTextColorForPaper(paper: Rgba): Rgba {
+    val lum = 0.299 * paper.r + 0.587 * paper.g + 0.114 * paper.b
+    return if (lum < 128.0) TextFlow.DEFAULT_COLOR else Rgba(28, 28, 28, 255)
+}
+
+/** Ensures every theme-following [TextItem] in [items] is laid out with ink contrasting against [paper]. */
+fun reflowTextForPaper(items: List<CanvasItem>, paper: Rgba) {
+    val ink = autoTextColorForPaper(paper)
+    for (item in items) {
+        if (item is TextItem) item.bindAutoColor { ink }
     }
 }
 

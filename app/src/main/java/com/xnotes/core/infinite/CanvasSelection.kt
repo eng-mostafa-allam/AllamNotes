@@ -18,8 +18,10 @@ import com.xnotes.core.model.GeometrySnapshot
 import com.xnotes.core.model.GlueFollow
 import com.xnotes.core.model.ShapeHandle
 import com.xnotes.core.model.ShapeItem
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.TapeItem
 import com.xnotes.core.model.TapeMode
+import com.xnotes.core.model.TextItem
 import com.xnotes.core.tape.TapeGeometry
 
 /**
@@ -124,15 +126,19 @@ class CanvasSelection(private val doc: InfiniteDocument) {
     fun handles(screenMargin: Double = 0.0): List<ResizeHandle> {
         loneTapeStrip?.let { t -> return listOf(ResizeHandle(HandleId.START, t.shape.points[0]), ResizeHandle(HandleId.END, t.shape.points[1])) }
         loneEndpointShape?.let { s -> return listOf(ResizeHandle(HandleId.START, s.start), ResizeHandle(HandleId.END, s.end)) }
+        if (items.isNotEmpty() && items.all { (it as? StickyNoteItem)?.collapsed == true }) return emptyList()
         val all = chromeBox(screenMargin)?.let { ResizeMath.obbHandles(it) } ?: return emptyList()
         // A pill scales by its corners and lengthens by its sides; nothing stretches it upright.
-        if (items.all { it is AudioItem }) return all.filter { it.id != HandleId.T && it.id != HandleId.B }
+        // Nor does a text box have a height to drag: its text decides that.
+        if (items.all { it is AudioItem } || items.all { it is TextItem }) {
+            return all.filter { it.id != HandleId.T && it.id != HandleId.B }
+        }
         val square = (items.singleOrNull() as? ShapeItem)?.shape?.keepsAspect == true
         return if (square || loneTapeBox != null) all.filter { it.id in CORNERS } else all
     }
 
-    /** True when the selection turns by a grip: never with a pill in it, nor a lone line, arrow or strip of tape, which its ends reorient. */
-    val turns: Boolean get() = items.none { it is AudioItem } && loneTapeStrip == null && loneEndpointShape == null
+    /** True when the selection turns by a grip: never with a pill, text box, or sticky note in it, nor a lone line, arrow or strip of tape, which its ends reorient. */
+    val turns: Boolean get() = items.none { it is AudioItem || it is TextItem || it is StickyNoteItem } && loneTapeStrip == null && loneEndpointShape == null
 
     /** The rotate grip's centre, [arm] content pixels past the box's top edge. */
     fun rotateGrip(arm: Double, screenMargin: Double = 0.0): Pt? =
@@ -242,8 +248,9 @@ class CanvasSelection(private val doc: InfiniteDocument) {
         val result = boxResize(from, handle, pointer, margin)
         box = result.obb
         applyLive(result.transform)
-        // A pill stops at its smallest by itself, so its box is read back from it.
-        if (items.all { it is AudioItem }) box = boxOf(items)
+        // A pill stops at its smallest by itself, a text box is as tall as its text sets,
+        // and a sticky note clamps to its minimum readable card size.
+        if (items.all { it is AudioItem } || items.all { it is TextItem } || items.all { it is StickyNoteItem }) box = boxOf(items)
     }
 
     /**

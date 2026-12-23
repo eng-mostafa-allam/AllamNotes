@@ -644,5 +644,32 @@ class CanvasSelectionTest {
         assertSame(a, c.start.target)
         assertEquals(Pt(100.0, 30.0), c.start.at)
     }
+
+    @Test fun textItemSelectionHidesTopBottomAndRotateHandlesAndRefitsOnResize() {
+        val measurer = com.xnotes.core.FakeTextMeasurer()
+        val text = com.xnotes.core.model.TextItem(
+            Pt(50.0, 60.0),
+            width = 240.0,
+            text = "This is a long enough sentence to wrap across multiple lines when narrowed.",
+            measurer = measurer,
+            autoWidth = false,
+        )
+        val doc = docOf(text)
+        val sel = CanvasSelection(doc)
+        sel.select(listOf(text))
+
+        assertTrue("TextItem must not offer rotation grip", !sel.turns)
+        val ids = sel.handles().map { it.id }.toSet()
+        assertTrue("T handle hidden for TextItem", HandleId.T !in ids)
+        assertTrue("B handle hidden for TextItem", HandleId.B !in ids)
+        assertTrue("L/R and corner handles remain available", HandleId.R in ids && HandleId.L in ids && HandleId.BR in ids)
+
+        val beforeW = text.bounds().w
+        val rightHandle = sel.handles().first { it.id == HandleId.R }.content
+        sel.beginTransform()
+        sel.resizeLive(HandleId.R, Pt(rightHandle.x - 100.0, rightHandle.y))
+        assertTrue("Narrowing R handle shrinks text width", text.bounds().w < beforeW)
+        assertEquals("Selection box height matches reflowed text height", text.bounds().h, sel.box!!.halfH * 2.0, 1e-6)
+    }
 }
 

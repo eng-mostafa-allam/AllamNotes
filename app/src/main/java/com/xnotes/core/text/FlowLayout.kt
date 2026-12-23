@@ -831,12 +831,18 @@ class FlowLayout(private val measurer: TextMeasurer, private val math: MathTypes
         val justify = para.align == ParaAlign.JUSTIFY &&
             !lastLineOfPara && !bl.hardBroken && bl.spaceCount > 0
         val extraPerSpace = if (justify) ((avail - bl.width) / bl.spaceCount).coerceAtLeast(0.0) else 0.0
+        val isRight = para.align == ParaAlign.RIGHT
         val alignOffset = when {
             centreDisplay || para.align == ParaAlign.CENTER -> ((avail - bl.width) / 2.0).coerceAtLeast(0.0)
-            para.align == ParaAlign.RIGHT -> (avail - bl.width).coerceAtLeast(0.0)
+            isRight -> (avail - bl.width).coerceAtLeast(0.0)
             else -> 0.0
         }
-        val left = contentRect.left + indentPx + alignOffset
+        val left = if (isRight) {
+            // Reserve list/indent gutter on the right edge for RTL / right-aligned paragraphs.
+            contentRect.left + alignOffset
+        } else {
+            contentRect.left + indentPx + alignOffset
+        }
         val xs = DoubleArray(n + 1)
         xs[0] = left
         var stretched = 0
@@ -902,15 +908,21 @@ class FlowLayout(private val measurer: TextMeasurer, private val math: MathTypes
             runStart = runEnd
         }
         val marker = if (firstLineOfPara && para.list != ListKind.NONE) {
-            val gutterLeft = contentRect.left + (if (para.quote != null) QUOTE_INSET_PX else 0.0) + para.indent * INDENT_STEP_PX
+            val baseInset = (if (para.quote != null) QUOTE_INSET_PX else 0.0) + para.indent * INDENT_STEP_PX
+            val gutterLeft = if (isRight) {
+                contentRect.right - baseInset - MARKER_GUTTER_PX
+            } else {
+                contentRect.left + baseInset
+            }
             val gutter = Rect(gutterLeft, y, MARKER_GUTTER_PX, bl.height)
             val font = FontSpec(flow.defaultSizePt, flow.defaultFace)
             if (para.list == ListKind.ORDERED) {
                 val label = "$ordinal."
                 val labelW = measurer.advances(label, font).sum()
-                Marker(para.list, para.checked, ordinal, gutter, label, gutter.right - MARKER_GAP - labelW, font)
+                val labelX = if (isRight) gutter.left + MARKER_GAP else gutter.right - MARKER_GAP - labelW
+                Marker(para.list, para.checked, ordinal, gutter, label, labelX, font, rtl = isRight)
             } else {
-                Marker(para.list, para.checked, ordinal, gutter, font = font)
+                Marker(para.list, para.checked, ordinal, gutter, font = font, rtl = isRight)
             }
         } else {
             null

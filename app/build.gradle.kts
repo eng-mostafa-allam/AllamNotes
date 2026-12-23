@@ -15,6 +15,14 @@ val keystoreProperties = Properties().apply {
     if (hasReleaseSigning) keystorePropertiesFile.inputStream().use { load(it) }
 }
 
+// Local-only Google Drive OAuth credentials (gitignored; never pushed to GitHub).
+val drivePropertiesFile = rootProject.file("drive.properties")
+val driveProperties = Properties().apply {
+    if (drivePropertiesFile.exists()) drivePropertiesFile.inputStream().use { load(it) }
+}
+fun escapeBuildConfigString(s: String): String =
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
 android {
     namespace = "com.xnotes"
     compileSdk = 36
@@ -26,6 +34,8 @@ android {
         targetSdk = 36
         versionCode = 75
         versionName = "0.9.13"
+        buildConfigField("String", "DRIVE_CLIENT_ID", escapeBuildConfigString(driveProperties.getProperty("DRIVE_CLIENT_ID", "")))
+        buildConfigField("String", "DRIVE_CLIENT_SECRET", escapeBuildConfigString(driveProperties.getProperty("DRIVE_CLIENT_SECRET", "")))
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
         }
@@ -82,6 +92,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // Lists every values-* translation in the manifest so Android 13+ offers a per-app language.

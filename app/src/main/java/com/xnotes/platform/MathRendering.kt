@@ -191,6 +191,14 @@ object MathRendering : MathTypesetter {
         queueLock.withLock { work.signal() }
     }
 
+    /** Release cached formula rasters and layouts under memory pressure; they rebuild lazily on demand. */
+    fun trim() {
+        synchronized(this) {
+            rasters.evictAll()
+            layouts.evictAll()
+        }
+    }
+
     /** The engine, waited for a while by a caller off the main thread that would rather not go without. */
     private fun awaitEngine(): Engine? {
         engine?.let { return it }

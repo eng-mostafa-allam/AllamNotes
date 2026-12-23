@@ -25,7 +25,14 @@ class ImageShader(contextGen: Int) {
      * time, so an image's orientation costs nothing but a different set of texture coordinates, and
      * [part] narrows them to the share of the image a sliced picture shows.
      */
-    fun draw(corners: FloatArray, texture: Int, rotationSteps: Int, alpha: Double = 1.0, part: com.xnotes.core.geometry.Rect? = null) {
+    fun draw(
+        corners: FloatArray,
+        texture: Int,
+        rotationSteps: Int,
+        alpha: Double = 1.0,
+        part: com.xnotes.core.geometry.Rect? = null,
+        premultiplied: Boolean = false,
+    ) {
         if (texture == 0) return
         program.use()
         program.set("uP0", corners[0], corners[1])
@@ -36,12 +43,20 @@ class ImageShader(contextGen: Int) {
         program.set("uPartFrom", (part?.left ?: 0.0).toFloat(), (part?.top ?: 0.0).toFloat())
         program.set("uPartTo", (part?.right ?: 1.0).toFloat(), (part?.bottom ?: 1.0).toFloat())
         program.set("uAlpha", alpha.coerceIn(0.0, 1.0).toFloat())
+        program.set("uPremul", if (premultiplied) 1 else 0)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texture)
         program.set("uTexture", 0)
         GLES30.glEnable(GLES30.GL_BLEND)
-        GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        if (premultiplied) {
+            GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        } else {
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        }
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        if (premultiplied) {
+            GLES30.glBlendFunc(GLES30.GL_SRC_ALPHA, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+        }
     }
 
     companion object {
@@ -76,11 +91,12 @@ class ImageShader(contextGen: Int) {
             precision mediump float;
             uniform sampler2D uTexture;
             uniform float uAlpha;
+            uniform int uPremul;
             in vec2 vUv;
             out vec4 fragColor;
             void main() {
                 vec4 c = texture(uTexture, vUv);
-                fragColor = vec4(c.rgb, c.a * uAlpha);
+                fragColor = (uPremul != 0) ? (c * uAlpha) : vec4(c.rgb, c.a * uAlpha);
             }
         """.trimIndent()
     }

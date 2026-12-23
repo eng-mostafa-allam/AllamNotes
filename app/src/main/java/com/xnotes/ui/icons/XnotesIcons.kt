@@ -408,6 +408,11 @@ object XnotesIcons {
         "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4",
         "M7.5 12l1.5 6 1.7-4 1.7 4 1.5-6",
     )
+    /** A document with an "M" mark: a Markdown (.md) document. */
+    val markdown = icon(
+        "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z", "M14 2v4a2 2 0 0 0 2 2h4",
+        "M8 18v-6l4 4 4-4v6",
+    )
     /** The top of a page with "PDF" lettered beneath it: exporting to PDF. */
     val pdfFile = icon(
         "M4 11V4a2 2 0 0 1 2-2h9l5 5v4", "M14 2v4a2 2 0 0 0 2 2h4",
@@ -418,6 +423,27 @@ object XnotesIcons {
 
     // About / feedback links.
     val info = icon(circle(12.0, 12.0, 10.0), "M12 16v-4", "M12 8h.01")
+    /** Sparkles / wand icon for AI Study & AI Folder Auto-Organize. */
+    val sparkles = icon(
+        "M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z",
+        "M20 3v4", "M22 5h-4", "M4 17v2", "M5 18h-2",
+    )
+    /** Clipboard with checkmark icon for MCQ Exams & Mistakes Bank. */
+    val mcqExam = icon(
+        roundRect(8.0, 2.0, 8.0, 4.0, 1.0),
+        "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2",
+        "M9 14l2 2 4-4",
+    )
+    /** Page split with a side-margin column for Batch AI Visual Margin. */
+    val visualMargin = icon(
+        roundRect(3.0, 3.0, 18.0, 18.0, 2.0),
+        "M14 3v18",
+        "M6.5 8h4",
+        "M6.5 12h4",
+        "M6.5 16h3",
+        "M16.5 9h2",
+        "M16.5 13h2",
+    )
     val bug = icon(
         "M8 2l1.88 1.88", "M14.12 3.88 16 2",
         "M9 7.13v-1a3.003 3.003 0 1 1 6 0v1",
@@ -432,4 +458,21 @@ object XnotesIcons {
     )
     val github = icon("M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22")
     val heart = icon("M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z")
+    /** Direct messaging / WhatsApp chat bubble. */
+    val messageCircle = icon(
+        "M7.9 20A9 9 0 1 0 4 16.1L2 22Z",
+    )
+    /** Cloud sync icon for Google Drive Folder Sync. */
+    val cloudSync = icon(
+        "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242",
+        "M12 12v9",
+        "M8 17l4 4 4-4",
+    )
+    /** Two-way refresh / sync arrows. */
+    val syncArrows = icon(
+        "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8",
+        "M3 3v5h5",
+        "M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16",
+        "M16 16h5v5",
+    )
 }

@@ -5,8 +5,10 @@ import android.os.Looper
 import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
+import com.xnotes.canvas.FreehandLoopDetector
 import com.xnotes.canvas.HandleId
 import com.xnotes.canvas.InteractionController
+import com.xnotes.canvas.LoopLassoPrompt
 import com.xnotes.canvas.PinchGate
 import com.xnotes.canvas.ResizeMath
 import com.xnotes.canvas.SelectionMath
@@ -30,9 +32,11 @@ import com.xnotes.core.model.ImageItem
 import com.xnotes.core.model.Labelled
 import com.xnotes.core.model.Rgba
 import com.xnotes.core.model.ShapeItem
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.TapeItem
 import com.xnotes.core.model.TapeMode
+import com.xnotes.core.model.TextItem
 import com.xnotes.core.shapes.ShapeKind
 import com.xnotes.core.stroke.Sample
 import com.xnotes.core.stroke.Scribble
@@ -49,7 +53,10 @@ import com.xnotes.core.tools.ToolConfig
 import kotlin.math.exp
 
 /** What the current gesture is doing. */
-enum class CanvasPointerMode { IDLE, PAN, PINCH, DRAW, ERASE, SHAPE, BAND, LASSO, MOVE, RESIZE, ROTATE, VERTEX, POLYGON, CONNECT, JOINT, SLIDE, TAPE }
+enum class CanvasPointerMode {
+    IDLE, PAN, PINCH, DRAW, ERASE, SHAPE, BAND, LASSO, MOVE, RESIZE, ROTATE, VERTEX, POLYGON, CONNECT, JOINT, SLIDE, TAPE,
+    STICKY_DRAG, SHOT, SHOT_RESIZE, SHOT_MOVE,
+}
 
 /**
  * Gestures on the infinite canvas.
@@ -68,6 +75,8 @@ class InfiniteInteraction(
     private val requestRender: () -> Unit,
     /** Called whenever the view moved, so the host can refresh a zoom readout or schedule a save. */
     private val onViewChanged: () -> Unit = {},
+    /** Any pointer touched the canvas surface; used by the toolbar to auto-collapse pen/highlighter sub-rows. */
+    private val onCanvasPress: () -> Unit = {},
     /** Two fingers just moved enough to be a pinch: surface the zoom pill. */
     private val onPinchEngaged: () -> Unit = {},
     /** True while a gesture or a glide is live, so the renderer can keep drawing every refresh. */
@@ -130,8 +139,22 @@ class InfiniteInteraction(
     private val onAudioTap: (Pt) -> Boolean = { false },
     /** Peel this tape back, or cover it again: a look, never an edit. */
     private val onPeelTape: (TapeItem) -> Unit = {},
+    /** A tap on a sticky note's collapsed pin or header collapse/edit button; true when handled. */
+    private val onTapSticky: (Pt, Boolean) -> Boolean = { _, _ -> false },
+    /** Returns `(sticky, isPin)` when [at] hits the topmost sticky note's collapsed pin or expanded header drag grip. */
+    private val findStickyControlAt: (Pt) -> Pair<StickyNoteItem, Boolean>? = { null },
+    /** Commits an always-on sticky note / collapsed pin drag `(dx, dy)` in `history` without opening a collapsed pin. */
+    private val onMoveSticky: (StickyNoteItem, Double, Double) -> Unit = { _, _, _ -> },
+    /** Expands a collapsed sticky note pin undoably after a quick tap (`< touchSlop`). */
+    private val onExpandSticky: (StickyNoteItem) -> Unit = {},
+    /** Scribble-erase that hit attached strokes inside expanded sticky notes (and optionally canvas items). */
+    private val onScribbleEraseSticky: (Stroke, List<CanvasItem>, Map<StickyNoteItem, Set<Stroke>>) -> Unit = { _, _, _ -> },
     /** The view was panned or pinched by hand, as distinct from moved by the app. */
     private val onUserMovedView: () -> Unit = {},
+    /** Smart floating Lasso button offered briefly after drawing a freehand closed loop around strokes. */
+    private val onLoopLassoPrompt: (LoopLassoPrompt?) -> Unit = {},
+    /** Called when the user taps the floating Lasso icon: remove the loop stroke and select [members]. */
+    private val onAcceptLoopLasso: (Stroke, List<CanvasItem>) -> Unit = { _, _ -> },
 ) {
 
     private val choreographer = Choreographer.getInstance()
@@ -158,6 +181,7 @@ class InfiniteInteraction(
         set(value) {
             // Leaving the shape tool ends a polygon placed corner by corner, keeping what is down.
             if (value != field && value != Tool.SHAPE) finishPolygonDraft()
+            if (value != field && field == Tool.SCREENSHOT) clearScreenshot()
             field = value
         }
 
@@ -228,6 +252,15 @@ class InfiniteInteraction(
         private set
     val lassoPoints = ArrayList<Pt>()
     private var bandAnchor = Pt.ZERO
+
+    // Screenshot capture rectangle in content space, kept frozen with resize/move handles until copied/shared/asked.
+    var screenshotRect: Rect? = null
+        private set
+    private var screenshotOrigin = Pt.ZERO
+    private var shotStart: Rect? = null
+    private var shotGrab: HandleId? = null
+    private var shotGrabAt = Pt.ZERO
+    private var panMayDismissScreenshot = false
 
     // The live transform drag.
     private var grabHandle: HandleId? = null
@@ -334,10 +367,31 @@ class InfiniteInteraction(
     // Android took back a finger of this touch, so the rest of it is ignored.
     private var touchTakenBack = false
 
+    // SMART FREEHAND CLOSED-LOOP -> LASSO PROMPT
+    private data class PendingLoopLasso(
+        val id: Long,
+        val stroke: Stroke,
+        val polygon: List<Pt>,
+    )
+
+    private var pendingLoopLasso: PendingLoopLasso? = null
+    private var loopLassoSeq = 0L
+    private var loopLassoHideRunnable: Runnable? = null
+
+    // Always-active Sticky Note left-header drag grip & collapsed pin Tap-vs-Drag
+    private var stickyDragItem: StickyNoteItem? = null
+    private var stickyDragWasPin = false
+    private var stickyDragDownViewport = Pt.ZERO
+    private var stickyDragAnchorContent = Pt.ZERO
+    private var stickyDragMovedBy = Pt.ZERO
+    private var stickyDragExceededSlop = false
+
     fun onTouch(e: MotionEvent): Boolean {
         if (touchTakenBack && e.actionMasked != MotionEvent.ACTION_DOWN) return true
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                onCanvasPress()
+                dismissLoopLasso()
                 touchTakenBack = false
                 tapCandidate = true
                 tapDownAt = Pt(e.x.toDouble(), e.y.toDouble())
@@ -422,6 +476,24 @@ class InfiniteInteraction(
     }
 
     /**
+     * The topmost unlocked [TextItem] at viewport [vp] for double-tap editing. Unlike shapes, text
+     * boxes have no vertex handles, so a double tap opens the editor even if the box is already
+     * selected.
+     */
+    fun textTargetAt(vp: Pt, toolType: Int): TextItem? {
+        val fingerPans = toolType == MotionEvent.TOOL_TYPE_FINGER && !fingerDraws && tool.fingerPansWhenOff
+        if (tool != Tool.SHAPE && tool != Tool.SELECT && tool != Tool.TEXT && tool != Tool.TEXT_BOX && !fingerPans) {
+            return null
+        }
+        val at = viewport.viewportToContent(vp)
+        val reach = InteractionController.OUTLINE_GRAB / viewport.zoom
+        val near = Rect(at.x - reach, at.y - reach, 2 * reach, 2 * reach)
+        return itemsIn(near).lastOrNull { item ->
+            item is TextItem && !item.locked && (item.contains(at) || item.paintBounds().outset(reach).contains(at))
+        } as? TextItem
+    }
+
+    /**
      * The topmost unlocked shape at viewport [vp] that takes a label, for a double tap with the
      * Shape or Select tool or a finger that pans: on its outline, fill or label, or anywhere inside.
      * None when that shape was in [selectedBefore], the selection as the first tap went down: on a
@@ -464,6 +536,11 @@ class InfiniteInteraction(
         dismissPressAt = null
         panVel = Pt.ZERO
         liveStroke = null
+        screenshotRect = null
+        shotStart = null
+        shotGrab = null
+        panMayDismissScreenshot = false
+        abandonStickyDrag()
         endLift()
         onWetStroke(null)
         onLiftSelection(emptyList(), LiftTransform.NONE)
@@ -510,6 +587,22 @@ class InfiniteInteraction(
             else -> null
         }
         val at = viewport.viewportToContent(Pt(vx, vy))
+        if (!hitsActiveSelectionHandle(at) && !(tool == Tool.SCREENSHOT && fingerHitsCapture(at))) {
+            findStickyControlAt(at)?.let { (sticky, isPin) ->
+                cancelLongPress()
+                if (polygonDraft != null) finishPolygonDraft()
+                stickyDragItem = sticky
+                stickyDragWasPin = isPin
+                stickyDragDownViewport = Pt(vx, vy)
+                stickyDragAnchorContent = at
+                stickyDragMovedBy = Pt.ZERO
+                stickyDragExceededSlop = false
+                if (!isPin && hasSelection()) clearSelection()
+                mode = CanvasPointerMode.STICKY_DRAG
+                setInteractive(false, false)
+                return
+            }
+        }
         val drawing = (tool.isStroke || tool == Tool.SHAPE || tool == Tool.TAPE) && toolType != MotionEvent.TOOL_TYPE_FINGER
         // Taken before a draft is finished below, since that selects its polygon.
         val selected = hasSelection()
@@ -531,6 +624,8 @@ class InfiniteInteraction(
             // and a finger may grab it even with finger-draw off. Both are the paged canvas's
             // rules; without them a selection could only be handled by a stylus.
             onSelection && drawing -> Tool.SELECT
+            toolType == MotionEvent.TOOL_TYPE_FINGER && !fingerDraws && tool == Tool.SCREENSHOT &&
+                fingerHitsCapture(at) -> Tool.SCREENSHOT
             toolType == MotionEvent.TOOL_TYPE_FINGER && !fingerDraws && tool.fingerPansWhenOff &&
                 onSelection -> Tool.SELECT
             toolType == MotionEvent.TOOL_TYPE_FINGER && !fingerDraws && tool.fingerPansWhenOff -> Tool.PAN
@@ -539,6 +634,7 @@ class InfiniteInteraction(
         // A press that lands off the selection with anything but the selection tools dismisses it,
         // which is what makes an empty tap put the chrome away.
         panMayDismiss = false
+        panMayDismissScreenshot = effective == Tool.PAN && screenshotRect != null && !fingerHitsCapture(at)
         strokeDismissedSelection = false
         if (!onSelection && effective != Tool.SELECT && effective != Tool.LASSO) {
             if (effective == Tool.PAN) {
@@ -563,6 +659,7 @@ class InfiniteInteraction(
             effective == Tool.SHAPE -> beginShape(vx, vy)
             effective == Tool.SELECT -> beginSelect(vx, vy)
             effective == Tool.LASSO -> beginLasso(vx, vy)
+            effective == Tool.SCREENSHOT -> beginScreenshotGesture(vx, vy)
             effective == Tool.TAPE -> beginTape(vx, vy)
             else -> beginPan(vx, vy, fromPenButton = buttonTool == Tool.PAN)
         }
@@ -580,7 +677,9 @@ class InfiniteInteraction(
     private fun armLongPress(at: Pt, onSelection: Boolean, isFinger: Boolean) {
         cancelLongPress()
         if (!isFinger || onSelection) return
-        val hit = itemAt(viewport.viewportToContent(at))
+        val contentAt = viewport.viewportToContent(at)
+        if (tool == Tool.SCREENSHOT && fingerHitsCapture(contentAt)) return
+        val hit = itemAt(contentAt)
         // The eraser is the one tool a grab would fight with, so it is the one that leaves an item
         // alone. Everything else hands it over, which is what makes a held finger pick something up
         // without having to reach for the selection tool first.
@@ -656,9 +755,14 @@ class InfiniteInteraction(
         if (mode == CanvasPointerMode.DRAW && drawingIsStylus) return
         if (mode == CanvasPointerMode.ERASE && drawingIsStylus) return
         if (mode == CanvasPointerMode.TAPE && drawingIsStylus) return
+        if (mode == CanvasPointerMode.STICKY_DRAG && drawingIsStylus) return
+        if ((mode == CanvasPointerMode.SHOT || mode == CanvasPointerMode.SHOT_RESIZE || mode == CanvasPointerMode.SHOT_MOVE) && drawingIsStylus) return
         if (e.pointerCount >= 2) {
             if (mode == CanvasPointerMode.DRAW) abandonStroke()
             if (mode == CanvasPointerMode.TAPE) abandonTape()
+            if (mode == CanvasPointerMode.STICKY_DRAG) abandonStickyDrag()
+            if (mode == CanvasPointerMode.SHOT) clearScreenshot()
+            if (mode == CanvasPointerMode.SHOT_RESIZE || mode == CanvasPointerMode.SHOT_MOVE) abandonScreenshotAdjust()
             // A finger erase yields to a pinch: commit what it already removed rather than lose it.
             if (mode == CanvasPointerMode.ERASE) endErase()
             beginPinch(e)
@@ -688,6 +792,10 @@ class InfiniteInteraction(
             CanvasPointerMode.ROTATE -> extendRotate(e.getX(0).toDouble(), e.getY(0).toDouble())
             CanvasPointerMode.VERTEX -> extendVertex(e.getX(0).toDouble(), e.getY(0).toDouble())
             CanvasPointerMode.POLYGON -> showPolygonDraft(viewport.viewportToContent(Pt(e.getX(0).toDouble(), e.getY(0).toDouble())))
+            CanvasPointerMode.STICKY_DRAG -> extendStickyDrag(e.getX(0).toDouble(), e.getY(0).toDouble())
+            CanvasPointerMode.SHOT -> extendScreenshot(e.getX(0).toDouble(), e.getY(0).toDouble())
+            CanvasPointerMode.SHOT_RESIZE -> extendScreenshotResize(e.getX(0).toDouble(), e.getY(0).toDouble())
+            CanvasPointerMode.SHOT_MOVE -> extendScreenshotMove(e.getX(0).toDouble(), e.getY(0).toDouble())
             CanvasPointerMode.IDLE -> Unit
         }
     }
@@ -710,17 +818,26 @@ class InfiniteInteraction(
             (mode == CanvasPointerMode.PINCH && pinchGate.engaged && pinchPanAllowed())
         // A pan that never moved is a tap, and a tap on a pill plays it, as a finger opens links on a note.
         val panTap = mode == CanvasPointerMode.PAN && !panFromPenButton && panWasTap(e.getX(0).toDouble(), e.getY(0).toDouble())
-        // A tape lies over whatever else the tap could reach, so it takes the tap first.
-        val tapeTapped = panTap && peelTapeAt(viewport.viewportToContent(Pt(e.getX(0).toDouble(), e.getY(0).toDouble())))
-        val audioTapped = !tapeTapped && panTap && onAudioTap(viewport.viewportToContent(Pt(e.getX(0).toDouble(), e.getY(0).toDouble())))
+        val tapContent = if (panTap) viewport.viewportToContent(Pt(e.getX(0).toDouble(), e.getY(0).toDouble())) else null
+        // A sticky note's pin / header controls take a tap first.
+        val stickyTapped = tapContent != null && onTapSticky(tapContent, false)
+        // A tape lies over whatever else the tap could reach, so it takes the tap next.
+        val tapeTapped = !stickyTapped && tapContent != null && peelTapeAt(tapContent)
+        val audioTapped = !stickyTapped && !tapeTapped && tapContent != null && onAudioTap(tapContent)
         // A finger tap off the selection puts it away; a tap is the only way to say so with a
         // finger, since a drag there is a pan.
-        if (!audioTapped && !tapeTapped && mode == CanvasPointerMode.PAN && panMayDismiss &&
+        if (!stickyTapped && !audioTapped && !tapeTapped && mode == CanvasPointerMode.PAN && panMayDismiss &&
             panWasTap(e.getX(0).toDouble(), e.getY(0).toDouble())
         ) {
             clearSelection()
         }
+        if (!stickyTapped && !audioTapped && !tapeTapped && mode == CanvasPointerMode.PAN && panMayDismissScreenshot &&
+            panWasTap(e.getX(0).toDouble(), e.getY(0).toDouble())
+        ) {
+            clearScreenshot()
+        }
         panMayDismiss = false
+        panMayDismissScreenshot = false
         if (mode == CanvasPointerMode.PAN && panMayCommit && panWasTap(e.getX(0).toDouble(), e.getY(0).toDouble())) onCommitText()
         panMayCommit = false
         if (mode == CanvasPointerMode.DRAW) endDraw(e)
@@ -740,6 +857,9 @@ class InfiniteInteraction(
             CanvasPointerMode.JOINT -> endJoint(e.eventTime)
             CanvasPointerMode.SLIDE -> endSlide()
             CanvasPointerMode.POLYGON -> endPolygonTap(viewport.viewportToContent(Pt(e.getX(0).toDouble(), e.getY(0).toDouble())), e.eventTime)
+            CanvasPointerMode.STICKY_DRAG -> endStickyDrag()
+            CanvasPointerMode.SHOT -> endScreenshot()
+            CanvasPointerMode.SHOT_RESIZE, CanvasPointerMode.SHOT_MOVE -> endScreenshotAdjust()
             CanvasPointerMode.IDLE -> dismissPressAt?.let { at ->
                 dismissPressAt = null
                 if (tapCandidate) shapeTap(at)
@@ -757,6 +877,7 @@ class InfiniteInteraction(
     }
 
     private fun abortGesture() {
+        dismissLoopLasso()
         cancelLongPress()
         if (mode == CanvasPointerMode.DRAW) abandonStroke()
         if (mode == CanvasPointerMode.ERASE) endErase()
@@ -775,6 +896,9 @@ class InfiniteInteraction(
         if (mode == CanvasPointerMode.JOINT) abandonJoint()
         if (mode == CanvasPointerMode.SLIDE) abandonSlide()
         if (mode == CanvasPointerMode.POLYGON) showPolygonDraft(null)
+        if (mode == CanvasPointerMode.STICKY_DRAG) abandonStickyDrag()
+        if (mode == CanvasPointerMode.SHOT) clearScreenshot()
+        if (mode == CanvasPointerMode.SHOT_RESIZE || mode == CanvasPointerMode.SHOT_MOVE) abandonScreenshotAdjust()
         if ((mode == CanvasPointerMode.ROTATE || mode == CanvasPointerMode.RESIZE) && liftedTransform) {
             selection()?.previewBack()
             if (bakedInLift.isNotEmpty()) selection()?.applyLiveTo(bakedInLift, Affine.IDENTITY)
@@ -908,10 +1032,13 @@ class InfiniteInteraction(
         // A bare tap whose only job was to dismiss the selection drops the dot it would leave.
         val dismissTap = strokeDismissedSelection && tapCandidate
         strokeDismissedSelection = false
+        // A bare tap on a sticky note pin or header button toggles/edits it with no stray dot.
+        val stickyTap = !dismissTap && stroke != null && !stroke.isEmpty && tapCandidate &&
+            e.eventTime - tapDownTime < InteractionController.LONG_PRESS_MS && onTapSticky(Pt(stroke.xAt(0), stroke.yAt(0)), false)
         // So does a bare tap on tape, which peels it back or covers it again.
-        val tapeTap = !dismissTap && stroke != null && !stroke.isEmpty && tapCandidate &&
+        val tapeTap = !dismissTap && !stickyTap && stroke != null && !stroke.isEmpty && tapCandidate &&
             e.eventTime - tapDownTime < InteractionController.LONG_PRESS_MS && peelTapeAt(Pt(stroke.xAt(0), stroke.yAt(0)))
-        if (stroke == null || stroke.isEmpty || dismissTap || tapeTap) {
+        if (stroke == null || stroke.isEmpty || dismissTap || stickyTap || tapeTap) {
             onWetStroke(null)
             return
         }
@@ -919,9 +1046,56 @@ class InfiniteInteraction(
         // buffer is deliberately not cleared here: the commit releases it in the same step, so no
         // frame can land between the two and blink.
         stroke.finished = true
+        val eligibleForLoopLasso = !wandEnabled &&
+            !stroke.straight &&
+            stroke.tool.isStroke &&
+            stroke.tool != Tool.HIGHLIGHTER
+        val rawLoopPath = if (eligibleForLoopLasso) {
+            List(stroke.sampleCount) { Pt(stroke.xAt(it), stroke.yAt(it)) }
+        } else {
+            null
+        }
         simplifyForCommit(stroke)
         if (scribbleErase(stroke)) return
         onCommitStroke(stroke)
+        if (rawLoopPath != null) maybeOfferLoopLasso(stroke, rawLoopPath)
+    }
+
+    private fun maybeOfferLoopLasso(stroke: Stroke, rawPath: List<Pt>) {
+        if (hasSelection()) return
+        val dpPerUnit = viewport.zoom / devicePxPerDp().coerceAtLeast(1e-9)
+        val poly = FreehandLoopDetector.detectClosedLoop(rawPath, dpPerUnit) ?: return
+        val candidates = itemsIn(Rect.bounding(poly))
+        if (!FreehandLoopDetector.enclosesAnyItem(poly, candidates, exclude = stroke)) return
+
+        val boundsViewport = viewport.contentToViewport(Rect.bounding(poly))
+        dismissLoopLasso()
+        val id = ++loopLassoSeq
+        pendingLoopLasso = PendingLoopLasso(id, stroke, poly)
+        onLoopLassoPrompt(LoopLassoPrompt(id, boundsViewport))
+        val r = Runnable { dismissLoopLasso() }
+        loopLassoHideRunnable = r
+        handler.postDelayed(r, InteractionController.LOOP_LASSO_TIMEOUT_MS)
+    }
+
+    /** Hides any active floating loop-to-lasso button immediately, keeping the drawn circle intact. */
+    fun dismissLoopLasso() {
+        loopLassoHideRunnable?.let { handler.removeCallbacks(it) }
+        loopLassoHideRunnable = null
+        if (pendingLoopLasso != null) {
+            pendingLoopLasso = null
+            onLoopLassoPrompt(null)
+        }
+    }
+
+    /** Removes the drawn loop stroke and selects every enclosed item with the Lasso rule. */
+    fun acceptLoopLasso() {
+        val pending = pendingLoopLasso ?: return
+        dismissLoopLasso()
+        val bounds = Rect.bounding(pending.polygon)
+        val members = SelectionMath.lassoMembers(itemsIn(bounds), pending.polygon)
+            .filter { it !== pending.stroke }
+        onAcceptLoopLasso(pending.stroke, members)
     }
 
     /** Scribble to erase: when [stroke] reads as a scribble over ink, erase that instead of committing it. */
@@ -932,12 +1106,40 @@ class InfiniteInteraction(
         val path = List(stroke.sampleCount) { Pt(stroke.xAt(it), stroke.yAt(it)) }
         val passes = Scribble.passes(path, dpPerUnit) ?: return false
         val radius = stroke.config.baseWidth / 2.0 + Scribble.TOUCH_DP / dpPerUnit
-        // Images, text and anything locked are spared, as the eraser spares them; a scribble is ink, so it takes only lines.
-        val candidates = itemsIn(Rect.bounding(path).outset(radius)).filter { EraseRule.erasable(it) }
-        val taken = Scribble.taken(passes, radius, candidates) { c, x, y, r -> EraseRule.touchesLine(c, x, y, r) }
+        val reach = Rect.bounding(path).outset(radius)
+        val nearby = itemsIn(reach)
+        val candidates = ArrayList<Any>()
+        nearby.filterTo(candidates) { EraseRule.erasable(it) }
+        for (item in nearby) {
+            if (item is StickyNoteItem && !item.locked && !item.collapsed && item.bodyRect().intersects(reach)) {
+                for (st in item.strokes) {
+                    if (st.paintBounds().intersects(reach)) candidates.add(item to st)
+                }
+            }
+        }
+        val taken = Scribble.taken(passes, radius, candidates) { c, x, y, r ->
+            when (c) {
+                is CanvasItem -> EraseRule.touchesLine(c, x, y, r)
+                is Pair<*, *> -> (c.second as? Stroke)?.let { EraseRule.touchesLine(it, x, y, r) } == true
+                else -> false
+            }
+        }
         if (taken.isEmpty()) return false
         onWetStroke(null)
-        onScribbleErase(stroke, taken)
+        val canvasTaken = taken.filterIsInstance<CanvasItem>()
+        val stickyTaken = java.util.IdentityHashMap<StickyNoteItem, MutableSet<Stroke>>()
+        for (entry in taken) {
+            if (entry is Pair<*, *>) {
+                val note = entry.first as? StickyNoteItem ?: continue
+                val st = entry.second as? Stroke ?: continue
+                stickyTaken.getOrPut(note) { java.util.Collections.newSetFromMap(java.util.IdentityHashMap()) }.add(st)
+            }
+        }
+        if (stickyTaken.isEmpty()) {
+            onScribbleErase(stroke, canvasTaken)
+        } else {
+            onScribbleEraseSticky(stroke, canvasTaken, stickyTaken)
+        }
         return true
     }
 
@@ -948,6 +1150,57 @@ class InfiniteInteraction(
     /** False while a move or a handle drag is in flight, when the shader carries the ink and dots would lag. */
     val showsEditDots: Boolean
         get() = mode != CanvasPointerMode.MOVE && mode != CanvasPointerMode.RESIZE && mode != CanvasPointerMode.ROTATE
+
+    private fun hitsActiveSelectionHandle(at: Pt): Boolean {
+        val sel = selection() ?: return false
+        if (sel.isEmpty) return false
+        val tolerance = HANDLE_TOUCH_PX / viewport.zoom
+        val margin = frameMargin()
+        val grip = sel.rotateGrip(OverlayTessellator.GRIP_ARM_PX / viewport.zoom, margin)
+        if (grip != null && at.distanceTo(grip) <= tolerance) return true
+        return sel.hitHandle(at, tolerance, margin) != null
+    }
+
+    private fun extendStickyDrag(vx: Double, vy: Double) {
+        val sticky = stickyDragItem ?: return
+        if (!stickyDragExceededSlop && Pt(vx, vy).distanceTo(stickyDragDownViewport) > TAP_SLOP_PX) {
+            stickyDragExceededSlop = true
+            if (!sticky.locked && hasSelection()) clearSelection()
+        }
+        if (stickyDragExceededSlop && !sticky.locked) {
+            val at = viewport.viewportToContent(Pt(vx, vy))
+            stickyDragMovedBy = Pt(at.x - stickyDragAnchorContent.x, at.y - stickyDragAnchorContent.y)
+            onLiftSelection(listOf(sticky), LiftTransform.shift(stickyDragMovedBy.x, stickyDragMovedBy.y))
+            requestRender()
+        }
+    }
+
+    private fun endStickyDrag() {
+        val sticky = stickyDragItem ?: return
+        val wasPin = stickyDragWasPin
+        val exceeded = stickyDragExceededSlop
+        val delta = stickyDragMovedBy
+        stickyDragItem = null
+        stickyDragMovedBy = Pt.ZERO
+        stickyDragExceededSlop = false
+        onLiftSelection(emptyList(), LiftTransform.NONE)
+        if (wasPin && !exceeded) {
+            tapCandidate = false
+            onExpandSticky(sticky)
+        } else if (exceeded && !sticky.locked && (kotlin.math.abs(delta.x) > 1e-6 || kotlin.math.abs(delta.y) > 1e-6)) {
+            tapCandidate = false
+            onMoveSticky(sticky, delta.x, delta.y)
+        }
+    }
+
+    private fun abandonStickyDrag() {
+        if (stickyDragItem != null) {
+            stickyDragItem = null
+            stickyDragMovedBy = Pt.ZERO
+            stickyDragExceededSlop = false
+            onLiftSelection(emptyList(), LiftTransform.NONE)
+        }
+    }
 
     /**
      * Whether [at] grabs the settled selection: its rotate grip, one of its handles, or its body.
@@ -1028,6 +1281,11 @@ class InfiniteInteraction(
                 return true
             }
             if (!c.touches(at, InteractionController.OUTLINE_GRAB / viewport.zoom)) return false
+            // Item 31: Dragging the body of a glued connector bends/slides its route while keeping ends glued.
+            if (c.start.glued || c.end.glued) {
+                beginJoint(ConnectorEdit.grabBody(c, at), at)
+                return true
+            }
             beginMoveAt(sel, at)
             return true
         }
@@ -1101,6 +1359,8 @@ class InfiniteInteraction(
         val sel = selection() ?: return
         val at = viewport.viewportToContent(Pt(vx, vy))
         setInteractive(false, false)
+        // A press on a sticky note's header collapse/edit button acts immediately, even when selected.
+        if (onTapSticky(at, true)) return
         // A press on a handle or the grip transforms; inside the box it moves; anywhere else
         // starts a fresh band, which is what makes an empty patch of canvas deselect.
         if (tryGrabSelection(sel, at)) return
@@ -1110,6 +1370,23 @@ class InfiniteInteraction(
         val hit = grabbableAt(at)
         if (hit != null) {
             if (sel.items.none { it === hit }) sel.select(listOf(hit))
+            val lone = sel.loneConnector
+            if (lone != null && (lone.start.glued || lone.end.glued)) {
+                val edit = ConnectorEdit.grab(lone, at, OverlayTessellator.DOT_TOUCH_PX / viewport.zoom)
+                if (edit != null) {
+                    beginJoint(edit, at)
+                    onSelectionChanged()
+                    return
+                }
+                if (lone.labelContains(at)) {
+                    beginSlide(lone)
+                    onSelectionChanged()
+                    return
+                }
+                beginJoint(ConnectorEdit.grabBody(lone, at), at)
+                onSelectionChanged()
+                return
+            }
             beginMoveAt(sel, at)
             onSelectionChanged()
             return
@@ -1123,7 +1400,14 @@ class InfiniteInteraction(
 
     /** Start dragging the selection from [at], the tail of every press that grabs one. */
     private fun beginMoveAt(sel: CanvasSelection, at: Pt) {
-        // A lone connector dragged by its line lets go of what it joined; anything else keeps it.
+        // Item 31: Never detach or free-move a lone glued connector when dragged by its wire body.
+        val lone = sel.loneConnector
+        if (lone != null && (lone.start.glued || lone.end.glued)) {
+            val edit = ConnectorEdit.grab(lone, at, OverlayTessellator.DOT_TOUCH_PX / viewport.zoom)
+                ?: ConnectorEdit.grabBody(lone, at)
+            beginJoint(edit, at)
+            return
+        }
         sel.beginTransform(rigid = true, pin = sel.loneConnector == null)
         moveAnchor = at
         movedBy = Pt.ZERO
@@ -1201,6 +1485,118 @@ class InfiniteInteraction(
         requestRender()
     }
 
+    // --- screenshot / crop ---
+
+    private fun fingerHitsCapture(content: Pt): Boolean {
+        val rect = screenshotRect ?: return false
+        return ResizeMath.hitHandle(ResizeMath.boxHandles(rect), content, HANDLE_TOUCH_PX / viewport.zoom) != null ||
+            rect.contains(content)
+    }
+
+    private fun beginScreenshotGesture(vx: Double, vy: Double) {
+        val content = viewport.viewportToContent(Pt(vx, vy))
+        setInteractive(false, false)
+        val rect = screenshotRect
+        if (rect != null) {
+            val grab = ResizeMath.hitHandle(ResizeMath.boxHandles(rect), content, HANDLE_TOUCH_PX / viewport.zoom)
+            if (grab != null) {
+                shotStart = rect
+                shotGrab = grab
+                mode = CanvasPointerMode.SHOT_RESIZE
+                onSelectionChanged()
+                requestRender()
+                return
+            }
+            if (rect.contains(content)) {
+                shotStart = rect
+                shotGrabAt = content
+                mode = CanvasPointerMode.SHOT_MOVE
+                onSelectionChanged()
+                requestRender()
+                return
+            }
+        }
+        clearScreenshot()
+        mode = CanvasPointerMode.SHOT
+        screenshotOrigin = content
+        screenshotRect = Rect.fromPoints(content, content)
+        onSelectionChanged()
+        requestRender()
+    }
+
+    private fun extendScreenshot(vx: Double, vy: Double) {
+        val content = viewport.viewportToContent(Pt(vx, vy))
+        screenshotRect = Rect.fromPoints(screenshotOrigin, content)
+        onSelectionChanged()
+        requestRender()
+    }
+
+    private fun extendScreenshotResize(vx: Double, vy: Double) {
+        val start = shotStart ?: return
+        val grab = shotGrab ?: return
+        val content = viewport.viewportToContent(Pt(vx, vy))
+        var left = start.left
+        var top = start.top
+        var right = start.right
+        var bottom = start.bottom
+        val minContent = InteractionController.SHOT_MIN / viewport.zoom.coerceAtLeast(1e-6)
+        val dir = ResizeMath.handleDirection(grab)
+        if (dir.x < 0) left = kotlin.math.min(content.x, right - minContent)
+        if (dir.x > 0) right = kotlin.math.max(content.x, left + minContent)
+        if (dir.y < 0) top = kotlin.math.min(content.y, bottom - minContent)
+        if (dir.y > 0) bottom = kotlin.math.max(content.y, top + minContent)
+        screenshotRect = Rect(left, top, right - left, bottom - top)
+        onSelectionChanged()
+        requestRender()
+    }
+
+    private fun extendScreenshotMove(vx: Double, vy: Double) {
+        val start = shotStart ?: return
+        val content = viewport.viewportToContent(Pt(vx, vy))
+        val d = content - shotGrabAt
+        screenshotRect = Rect(start.left + d.x, start.top + d.y, start.w, start.h)
+        onSelectionChanged()
+        requestRender()
+    }
+
+    private fun endScreenshot() {
+        val rect = screenshotRect
+        val minContent = InteractionController.SHOT_MIN / viewport.zoom.coerceAtLeast(1e-6)
+        mode = CanvasPointerMode.IDLE
+        if (rect == null || rect.w < minContent || rect.h < minContent) {
+            clearScreenshot()
+        } else {
+            onSelectionChanged()
+            requestRender()
+        }
+    }
+
+    private fun endScreenshotAdjust() {
+        mode = CanvasPointerMode.IDLE
+        shotGrab = null
+        shotStart = null
+        onSelectionChanged()
+        requestRender()
+    }
+
+    private fun abandonScreenshotAdjust() {
+        val start = shotStart ?: return
+        screenshotRect = start
+        shotGrab = null
+        shotStart = null
+        onSelectionChanged()
+        requestRender()
+    }
+
+    fun clearScreenshot() {
+        if (screenshotRect == null && shotStart == null) return
+        screenshotRect = null
+        shotStart = null
+        shotGrab = null
+        onSelectionChanged()
+        requestRender()
+    }
+
     /**
      * A drag in progress. The model is left exactly where it was and the renderer is told to draw
      * the selection offset, so a drag costs one uniform however much is selected. The box follows
@@ -1222,7 +1618,8 @@ class InfiniteInteraction(
     private fun endMove() {
         val sel = selection() ?: return
         sel.moveLive(movedBy.x, movedBy.y)
-        if (movedBy != Pt.ZERO) sel.loneConnector?.letGo()
+        // Item 31: Never call letGo() on a glued connector during MOVE.
+        if (movedBy != Pt.ZERO) sel.loneConnector?.takeUnless { it.start.glued || it.end.glued }?.letGo()
         onLiftSelection(emptyList(), LiftTransform.NONE)
         onCommitSelection(sel.buildCommand(movedOnly = true, dx = movedBy.x, dy = movedBy.y))
         onSelectionChanged()
@@ -1839,7 +2236,7 @@ class InfiniteInteraction(
         else rec.toShape(
             color, width, shapeConfig().fillFor(rec.kind, color), stroke.config.neon, stroke.config.neonStrength,
             dashed, stroke.config.dashLength, stroke.config.dashGap,
-        )
+        ).also { it.isShapeSnapped = true }
         // The stroke was never committed, so dropping it makes the wet ink vanish the moment it
         // snaps; the eventual pen up then commits nothing.
         liveStroke = null

@@ -18,9 +18,10 @@ object SettingsBackup {
         "last_folder", "render_scale", "finger_draw_auto_checked",
     )
 
-    /** The same among the preferences: performance switches, and paths to this device's own files. */
+    /** The same among the preferences: performance switches, paths to this device's own files, and local API keys. */
     private val DEVICE_PREFS = setOf(
         "cache_memory_mb", "disable_front_buffering", "start_fullscreen", "code_theme_path", "code_theme_name", "page_template_pdf",
+        "ai_api_configs", "ai_execution_mode",
     )
 
     /** [settings] as [Settings.toJson] wrote them, with what belongs to this device taken out. */

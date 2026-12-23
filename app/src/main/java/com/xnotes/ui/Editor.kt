@@ -326,7 +326,7 @@ private val sharedRecents = androidx.compose.runtime.mutableStateOf<List<com.xno
 enum class Pane { PRIMARY, SECONDARY }
 
 @Stable
-class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, SelectionMenuHost, LongPressMenuHost, TextEditHost, SwatchStore, ColorDropHost, AudioHost, CropHost, ZoomPillHost {
+class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, SelectionMenuHost, LoopLassoHost, LongPressMenuHost, TextEditHost, SwatchStore, ColorDropHost, AudioHost, CropHost, ZoomPillHost, ScreenshotMenuHost {
 
     private val appContext = context.applicationContext
 
@@ -464,7 +464,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         addView(view, android.widget.FrameLayout.LayoutParams(-1, -1))
         addView(pad, android.widget.FrameLayout.LayoutParams(-1, -1))
     }
-    private val textMeasurer = AndroidTextMeasurer()
+    private val textMeasurer = AndroidTextMeasurer().also {
+        com.xnotes.core.model.StickyNoteItem.defaultTextMeasurer = it
+    }
     private val imageCodec = AndroidImageCodec()
     private val codec = DocumentCodec(imageCodec, textMeasurer) { doc, pdfPage ->
         pdfSource?.takeIf { doc.pdfFile != null && it.file == doc.pdfFile }?.pageGeometry(pdfPage)
@@ -619,6 +621,15 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         private set
     var pageCount by mutableStateOf(state.document.pages.size)
         private set
+    /** Normalized scroll position [0f, 1f] for the smart side scrollbar. */
+    var scrollFraction by androidx.compose.runtime.mutableFloatStateOf(0f)
+        private set
+    /** Bumped whenever scroll position or page index moves, waking the auto-hide smart scrollbar. */
+    var scrollActivityTick by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+    private var lastTrackedScrollY: Double = Double.NaN
+    private var lastTrackedPageIndex: Int = -1
+    private var lastTrackedDoc: Document? = null
     var canUndo by mutableStateOf(false)
         private set
     var canRedo by mutableStateOf(false)
@@ -746,6 +757,10 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     var canvasPressSeq by androidx.compose.runtime.mutableIntStateOf(0)
         private set
 
+    /** Sticky note currently open in the edit dialog on a paged document, paired with its page index. */
+    var editingStickyNote by mutableStateOf<Pair<Int, com.xnotes.core.model.StickyNoteItem>?>(null)
+        private set
+
     /** Told of a tap on the pages that nothing on them took. */
     var onCanvasTap: (() -> Unit)? = null
 
@@ -848,8 +863,12 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     override val selectionMenuRect: com.xnotes.core.geometry.Rect? get() = selectionMenu
 
+    /** Smart floating Lasso button target after drawing a freehand closed loop, or null when hidden. */
+    override var loopLassoPrompt by mutableStateOf<com.xnotes.canvas.LoopLassoPrompt?>(null)
+        private set
+
     /** Viewport rect to anchor the screenshot tool's "copy as image" menu, or null when hidden. */
-    var screenshotMenu by mutableStateOf<com.xnotes.core.geometry.Rect?>(null)
+    override var screenshotMenu by mutableStateOf<com.xnotes.core.geometry.Rect?>(null)
         private set
 
     /** Long-press paste context menu target, or null when hidden. */
@@ -958,6 +977,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         displayName: String?,
         fromSession: Boolean = false,
     ) {
+        editingStickyNote = null
         yieldPane()
         flushAutosave() // a paged note may be open underneath; do not leave its edits unwritten
         doc.path = uri
@@ -1140,6 +1160,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         onContextMenu = { vp, content, locked -> contextMenu = ContextMenuTarget(vp.x, vp.y, content, locked) },
         onAddPageAtEnd = { addPageAtEnd() },
         onHaptic = { runCatching { view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) } },
+        onLoopLassoPrompt = { prompt -> loopLassoPrompt = prompt },
     )
 
     /**
@@ -1769,7 +1790,12 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         tableMenu = null
         state.document.dirty = true
         republishFlow(invalidate = !live)
-        if (live) onRender() else refreshContent()
+        if (live) {
+            onRender()
+            syncMirrorPeer(inkDirty = false)
+        } else {
+            refreshContent()
+        }
     }
 
     /** A burst landed. */
@@ -1854,6 +1880,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         controller.onBookmarkCorner = { toggleBookmark(it) }
         controller.onUserDraggedView = { onCanvasDrag?.invoke() }
         controller.onAudioTap = { pageIndex, local -> tapAudio(pageIndex, local) }
+        controller.onEditStickyNote = { pageIndex, sticky -> editingStickyNote = pageIndex to sticky }
         controller.onUserMovedView = { AudioPlayback.userMoved(this) }
         // Whatever is added while this note records takes the recording's moment.
         history.onPush = { command -> AudioRecording.stamp(this, command.added()) }
@@ -2095,11 +2122,13 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     override fun lockSelection() = controller.lockSelection()
     override fun unlockItem(item: com.xnotes.core.model.CanvasItem) = controller.unlockItem(item)
     override fun dismissSelectionMenu() { selectionMenu = null }
+    override fun acceptLoopLasso() = controller.acceptLoopLasso()
+    override fun dismissLoopLasso() = controller.dismissLoopLasso()
     override fun dismissContextMenu() { contextMenu = null }
     fun dismissScreenshot() = controller.clearScreenshot()
 
     /** Render the screenshot tool's capture rectangle to a PNG and put it on the system clipboard. */
-    fun copyScreenshotAsImage() {
+    override fun copyScreenshotAsImage() {
         val rect = controller.screenshotRect ?: return
         val bmp = renderRegionBitmap(rect)
         val ok = bmp != null && com.xnotes.platform.SystemClipboard.putImage(appContext, bmp, "xnotes capture")
@@ -2109,7 +2138,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     /** The screenshot tool's capture placed beside it as a picture, selected, as one undo step. */
-    fun duplicateScreenshot() {
+    override fun duplicateScreenshot() {
         val rect = controller.screenshotRect ?: return
         val bmp = renderRegionBitmap(rect)
         val file = bmp?.let { b ->
@@ -2156,13 +2185,244 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     /** The screenshot tool's capture as a PNG for the share sheet, putting the capture away; null when it failed. */
-    fun screenshotImageForShare(): java.io.File? {
+    override fun screenshotImageForShare(): java.io.File? {
         val rect = controller.screenshotRect ?: return null
         val file = renderRegionBitmap(rect)?.let { com.xnotes.platform.ShareFiles.png(appContext, it, state.document.title) }
         controller.clearScreenshot()
         controller.switchBackAfterScreenshot()
         if (file == null) message = appContext.getString(R.string.err_share_image)
         return file
+    }
+
+    /**
+     * Captures the active screenshot rectangle at a Vision-friendly resolution (`maxDim = 1280px`),
+     * encodes immediately to JPEG Base64, and recycles the [android.graphics.Bitmap] right away
+     * to protect 2 GB RAM devices (Item 29).
+     */
+    fun captureScreenshotForAskAi(): QuickAskCapture? {
+        val rect = controller.screenshotRect ?: return null
+        val pageIndex = state.pageIndexAtContent(rect.center) ?: state.currentPageIndex()
+        val anchorPageRect = state.toPageSpaceRect(pageIndex, rect)
+        val bmp = renderRegionBitmap(rect, maxDim = 1280.0)
+        controller.clearScreenshot()
+        controller.switchBackAfterScreenshot()
+        if (bmp == null) {
+            message = appContext.getString(R.string.ask_ai_err_capture)
+            return null
+        }
+        val encoded = encodeBitmapToVisionJpegAndRecycle(bmp)
+        if (encoded == null) {
+            message = appContext.getString(R.string.ask_ai_err_capture)
+            return null
+        }
+        return QuickAskCapture(
+            base64Jpeg = encoded.first,
+            widthPx = encoded.second,
+            heightPx = encoded.third,
+            pageIndex = pageIndex,
+            anchorPageRect = anchorPageRect,
+            canInsertNote = !readOnly,
+        )
+    }
+
+    /**
+     * Captures the active Lasso / selection bounds at a Vision-friendly resolution (`maxDim = 1280px`),
+     * encodes immediately to JPEG Base64, and recycles the [android.graphics.Bitmap] right away (Item 29).
+     */
+    fun captureSelectionForAskAi(): QuickAskCapture? {
+        val picked = controller.selectedItems()
+        if (picked.isEmpty()) return null
+        val locate = itemPageLocator()
+        var bounds: com.xnotes.core.geometry.Rect? = null
+        for (item in picked) {
+            val page = locate(item) ?: continue
+            val pr = state.pageRects.getOrNull(state.document.pages.indexOfFirst { it === page }) ?: continue
+            val cover = state.footprint(page)
+            val box = item.paintBounds().translate(pr.left - cover.left, pr.top - cover.top)
+            bounds = bounds?.union(box) ?: box
+        }
+        val contentRect = bounds ?: return null
+        val pageIndex = state.pageIndexAtContent(contentRect.center) ?: state.currentPageIndex()
+        val anchorPageRect = state.toPageSpaceRect(pageIndex, contentRect)
+        val bmp = renderRegionBitmap(contentRect, HashSet(picked), maxDim = 1280.0, includeFlow = true)
+        dismissSelectionMenu()
+        if (bmp == null) {
+            message = appContext.getString(R.string.ask_ai_err_capture)
+            return null
+        }
+        val encoded = encodeBitmapToVisionJpegAndRecycle(bmp)
+        if (encoded == null) {
+            message = appContext.getString(R.string.ask_ai_err_capture)
+            return null
+        }
+        return QuickAskCapture(
+            base64Jpeg = encoded.first,
+            widthPx = encoded.second,
+            heightPx = encoded.third,
+            pageIndex = pageIndex,
+            anchorPageRect = anchorPageRect,
+            canInsertNote = !readOnly,
+        )
+    }
+
+    /**
+     * Extracts lightweight text from ONLY the specified page (PDF text + page text items/labels)
+     * without loading extra files, capped to [maxChars] for fast, RAM-safe Quick Ask AI context.
+     * Snapshots `page.items` and `page.pdfKey` on the main thread, and runs PDFium `searchText`
+     * off-thread on `Dispatchers.IO` so the UI never freezes.
+     */
+    suspend fun extractCurrentPageLightText(pageIndex: Int, maxChars: Int = 4000): String {
+        val (pdfKey, source, itemsText) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            val page = state.document.pages.getOrNull(pageIndex) ?: return@withContext Triple(null, null, "")
+            val itemsBuf = StringBuilder()
+            for (item in page.items) {
+                if (itemsBuf.length >= maxChars) break
+                when (item) {
+                    is com.xnotes.core.model.TextItem -> {
+                        val md = com.xnotes.platform.DocumentMarkdownUtils.flowToMarkdown(item.flow).trim()
+                        if (md.isNotEmpty()) {
+                            if (itemsBuf.isNotEmpty()) itemsBuf.append("\n\n")
+                            itemsBuf.append(md)
+                        }
+                    }
+                    is com.xnotes.core.model.ShapeItem -> {
+                        val lbl = item.label?.text?.trim().orEmpty()
+                        if (lbl.isNotEmpty()) {
+                            if (itemsBuf.isNotEmpty()) itemsBuf.append('\n')
+                            itemsBuf.append(lbl)
+                        }
+                    }
+                    is com.xnotes.core.model.ConnectorItem -> {
+                        val lbl = item.label?.text?.trim().orEmpty()
+                        if (lbl.isNotEmpty()) {
+                            if (itemsBuf.isNotEmpty()) itemsBuf.append('\n')
+                            itemsBuf.append(lbl)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            Triple(page.pdfKey, pdfSource, itemsBuf.toString())
+        }
+        val pdfTxt = if (pdfKey != null && source != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { source.searchText(pdfKey)?.text.orEmpty().trim() }.getOrDefault("")
+            }
+        } else {
+            ""
+        }
+        val sb = StringBuilder()
+        if (pdfTxt.isNotEmpty()) sb.append(pdfTxt)
+        if (itemsText.isNotEmpty() && sb.length < maxChars) {
+            if (sb.isNotEmpty()) sb.append("\n\n")
+            sb.append(itemsText)
+        }
+        val out = sb.toString().trim()
+        return if (out.length <= maxChars) out else out.take(maxChars).trimEnd() + "…"
+    }
+
+    /** Inserts a Quick Ask AI answer as an undoable, movable and collapsible Sticky Note. */
+    fun insertQuickAiNoteBeside(
+        pageIndex: Int?,
+        anchorPageRect: Rect?,
+        markdown: String,
+    ): Boolean {
+        if (readOnly || markdown.isBlank()) return false
+        val prefKind = com.xnotes.core.model.StickyKind.fromId(preferences.lastStickyKind)
+        val prefStyle = com.xnotes.core.model.StickyStyle.fromId(preferences.lastStickyStyle)
+        val aiColor = com.xnotes.core.model.StickyNoteItem.aiTintFor(prefStyle)
+        if (canvasOpen) {
+            val inserted = infiniteOrNull?.insertQuickAskStickyNote(
+                markdown = markdown,
+                anchorRect = anchorPageRect,
+                kind = prefKind,
+                style = prefStyle,
+                color = aiColor,
+            ) ?: false
+            if (inserted) message = appContext.getString(R.string.ask_ai_inserted)
+            return inserted
+        }
+        val targetPageIndex = pageIndex ?: state.currentPageIndex()
+        val page = state.document.pages.getOrNull(targetPageIndex) ?: return false
+        val cover = state.footprint(page)
+        val margin = 20.0
+        val cardWidth = (cover.w * 0.50).coerceIn(280.0, 440.0)
+            .coerceAtMost((cover.w - 2.0 * margin).coerceAtLeast(com.xnotes.core.model.StickyNoteItem.MIN_WIDTH))
+        val maxCardH = (cover.h - 2.0 * margin)
+            .coerceIn(com.xnotes.core.model.StickyNoteItem.DEFAULT_HEIGHT, 560.0)
+        val notes = com.xnotes.platform.MindMapCanvasBuilder.buildQuickAskStickyNotes(
+            markdown = markdown,
+            center = cover.center,
+            width = cardWidth,
+            maxHeight = maxCardH,
+            measurer = textMeasurer,
+            kind = prefKind,
+            style = prefStyle,
+            color = aiColor,
+        )
+        if (notes.isEmpty()) return false
+        val first = notes[0]
+        val b = first.rect
+        val gap = 18.0
+        val (boxX, boxY) = if (anchorPageRect != null) {
+            val x = when {
+                anchorPageRect.right + gap + b.w <= cover.right - margin -> anchorPageRect.right + gap
+                anchorPageRect.left - gap - b.w >= cover.left + margin -> anchorPageRect.left - gap - b.w
+                else -> anchorPageRect.left
+            }
+            val y = if (x == anchorPageRect.left) anchorPageRect.bottom + gap else anchorPageRect.top
+            x to y
+        } else {
+            (cover.centerX - b.w / 2.0) to (cover.centerY - b.h / 2.0)
+        }
+        val clampedX = boxX.coerceIn(cover.left + margin, (cover.right - margin - b.w).coerceAtLeast(cover.left + margin))
+        val clampedY = boxY.coerceIn(cover.top + margin, (cover.bottom - margin - b.h).coerceAtLeast(cover.top + margin))
+        first.rect = com.xnotes.core.geometry.Rect(clampedX, clampedY, b.w, b.h)
+        // Place any continuation notes cleanly beside or below the previous note inside page bounds.
+        for (i in 1 until notes.size) {
+            val prev = notes[i - 1].rect
+            val cur = notes[i]
+            val nx = if (prev.right + gap + cur.rect.w <= cover.right - margin) {
+                prev.right + gap
+            } else {
+                (prev.left + 16.0).coerceIn(cover.left + margin, (cover.right - margin - cur.rect.w).coerceAtLeast(cover.left + margin))
+            }
+            val ny = if (nx == prev.right + gap) {
+                prev.top
+            } else {
+                (prev.bottom + gap).coerceIn(cover.top + margin, (cover.bottom - margin - cur.rect.h).coerceAtLeast(cover.top + margin))
+            }
+            cur.rect = com.xnotes.core.geometry.Rect(nx, ny, cur.rect.w, cur.rect.h)
+        }
+        for (note in notes) {
+            page.items.add(note)
+            state.appendToCache(page, note)
+        }
+        val cmd: Command = if (notes.size == 1) AddItem(page, notes[0]) else CompositeCommand(notes.map { AddItem(page, it) })
+        history.push(cmd)
+        state.document.dirty = true
+        refreshContent()
+        syncMirrorPeer()
+        controller.selectPlaced(targetPageIndex, notes)
+        view.requestRender()
+        message = appContext.getString(R.string.ask_ai_inserted)
+        return true
+    }
+
+    private fun encodeBitmapToVisionJpegAndRecycle(bmp: android.graphics.Bitmap): Triple<String, Int, Int>? = try {
+        val w = bmp.width
+        val h = bmp.height
+        val bos = java.io.ByteArrayOutputStream(32 * 1024)
+        val ok = bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos)
+        if (!ok) null else Triple(
+            android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP),
+            w,
+            h,
+        )
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { if (!bmp.isRecycled) bmp.recycle() }
     }
 
     // --- crop: a lone picture cut down to part of itself, for good ---
@@ -2241,14 +2501,15 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     /** Render a content-space rectangle (whatever it overlaps: pages, backgrounds, ink, the gap)
      *  into a bitmap, the screenshot tool's "what I see" capture. With [only], just those items
-     *  are drawn over the pages, and no typed text. */
+     *  are drawn over the pages, and typed flow text/math is omitted unless [includeFlow] is true. */
     private fun renderRegionBitmap(
         content: com.xnotes.core.geometry.Rect,
         only: Set<com.xnotes.core.model.CanvasItem>? = null,
+        maxDim: Double = 4096.0,
+        includeFlow: Boolean = only == null,
     ): android.graphics.Bitmap? {
         if (content.w <= 0.0 || content.h <= 0.0) return null
         // 2x content for crispness, but cap the longest side so a big capture can't blow up memory.
-        val maxDim = 4096.0
         val res = minOf(2.0, maxDim / content.w, maxDim / content.h).coerceAtLeast(0.05)
         val w = kotlin.math.ceil(content.w * res).toInt().coerceIn(1, maxDim.toInt())
         val h = kotlin.math.ceil(content.h * res).toInt().coerceIn(1, maxDim.toInt())
@@ -2280,9 +2541,14 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                         state.paintPageBackground?.invoke(page, r, res, local)
                     }
                 }
-                val showFlow = only == null && local.w > 0.0 && local.h > 0.0
+                val showFlow = includeFlow && local.w > 0.0 && local.h > 0.0
                 val items = itemsSnapshot(page).forExport().let { all -> if (only == null) all else all.filter { it in only } }
-                PageLayers.paint(items, { if (showFlow) state.paintFlow?.invoke(page, r, local) }) { it.paint(r) }
+                PageLayers.paint(items, {
+                    if (showFlow) {
+                        state.paintFlow?.invoke(page, r, local)
+                        state.paintMath?.invoke(page, r, local)
+                    }
+                }) { it.paint(r) }
             }
         }
         return surface.bitmap
@@ -2307,7 +2573,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         // Opening never waits, and queued first it runs before the old document's close.
         val old = pdfSource
         pdfSource = state.document.pdfFile?.let { com.xnotes.platform.PdfSource.open(it) }
-        old?.close()
+        if (old != null && old !== mirrorOf?.pdfSource && old !== sibling?.pdfSource) old.close()
         hasPdf = pdfSource != null
         // Asked for again: it rests on a note without a PDF, and wakes on the next one with a PDF.
         if (tool == Tool.MARKUP || (markupResting && tool == Tool.PAN)) selectTool(Tool.MARKUP)
@@ -2368,7 +2634,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         // that write out rather than pulling the source out from under it.
         val pending = noteWriteJob
         openPdfTemp?.let { old ->
-            if (old != keep) autosaveScope.launch { pending?.join(); old.delete() }
+            if (old != keep && old != sibling?.state?.document?.pdfFile) autosaveScope.launch { pending?.join(); old.delete() }
         }
         openPdfTemp = keep
     }
@@ -2708,7 +2974,12 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     fun insertImage(bytes: ByteArray) = insertImageAt(bytes, null)
 
     /** Insert an image, centred on [atContent] (or on the current page when null). */
-    fun insertImageAt(bytes: ByteArray, atContent: com.xnotes.core.geometry.Pt?) {
+    fun insertImageAt(
+        bytes: ByteArray,
+        atContent: com.xnotes.core.geometry.Pt?,
+        selectAfter: Boolean = false,
+        targetLongestEdge: Double? = null,
+    ) {
         val file = runCatching {
             java.io.File.createTempFile("img", null, imageDir).apply { writeBytes(bytes) }
         }.getOrNull()
@@ -2727,15 +2998,20 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val (iw, ih) = if (turn % 180 != 0) size.height to size.width else size.width to size.height
         val maxW = page.width * 0.6
         val maxH = page.height * 0.6
-        val scale = minOf(1.0, maxW / iw, maxH / ih)
+        val scale = if (targetLongestEdge != null && targetLongestEdge > 0.0) {
+            val baseScale = targetLongestEdge / maxOf(iw, ih).toDouble().coerceAtLeast(1.0)
+            minOf(baseScale, maxW / iw, maxH / ih)
+        } else {
+            minOf(1.0, maxW / iw, maxH / ih)
+        }
         val w = iw * scale
         val h = ih * scale
         // Placed anywhere on the paper, margins included, but never hanging off it.
         val cover = state.footprint(page)
         val rect = if (atContent != null && pr != null) {
             Rect(
-                (atContent.x - pr.left - w / 2 + cover.left).coerceIn(cover.left, cover.right - w),
-                (atContent.y - pr.top - h / 2 + cover.top).coerceIn(cover.top, cover.bottom - h),
+                (atContent.x - pr.left - w / 2 + cover.left).coerceIn(cover.left, (cover.right - w).coerceAtLeast(cover.left)),
+                (atContent.y - pr.top - h / 2 + cover.top).coerceIn(cover.top, (cover.bottom - h).coerceAtLeast(cover.top)),
                 w, h,
             )
         } else {
@@ -2747,6 +3023,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         history.push(AddItem(page, item))
         state.document.dirty = true
         refreshContent()
+        if (selectAfter) controller.selectPlaced(index, listOf(item))
         view.requestRender()
     }
 
@@ -2840,15 +3117,164 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         refreshStickers()
     }
 
-    /** Insert a sticker as a fresh copy, so the note never references the library file itself. */
-    fun insertSticker(file: java.io.File) {
-        val bytes = runCatching { file.takeIf { it.isFile }?.readBytes() }.getOrNull()
-        if (bytes == null) {
-            message = appContext.getString(R.string.err_read_sticker)
-            refreshStickers()
-            return
+    private fun insertStickerBytes(bytes: ByteArray) {
+        val centre = if (state.viewportW > 0 && state.viewportH > 0) {
+            state.viewportToContent(com.xnotes.core.geometry.Pt(state.viewportW / 2.0, state.viewportH / 2.0))
+        } else {
+            null
         }
-        insertImage(bytes)
+        val targetEdge = (110.0 * state.devicePxPerDp / state.zoom.coerceAtLeast(0.1)).coerceIn(36.0, 420.0)
+        insertImageAt(bytes, atContent = centre, selectAfter = true, targetLongestEdge = targetEdge)
+    }
+
+    /** Insert a sticker as a fresh copy, read off the main thread and placed at the visible viewport center. */
+    fun insertSticker(file: java.io.File) {
+        val targetDoc = state.document
+        autosaveScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { file.takeIf { it.isFile }?.readBytes() }.getOrNull()
+            }
+            if (!noteOpen || canvasOpen || state.document !== targetDoc) return@launch
+            if (bytes == null) {
+                message = appContext.getString(R.string.err_read_sticker)
+                refreshStickers()
+                return@launch
+            }
+            insertStickerBytes(bytes)
+        }
+    }
+
+    /** Insert one of the built-in vector-rendered study stickers as a selected, resizable [ImageItem]. */
+    fun insertBuiltInSticker(kind: com.xnotes.platform.BuiltInStickers.Kind) {
+        val targetDoc = state.document
+        autosaveScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { com.xnotes.platform.BuiltInStickers.renderPngBytes(kind) }.getOrNull()
+            } ?: return@launch
+            if (!noteOpen || canvasOpen || state.document !== targetDoc) return@launch
+            insertStickerBytes(bytes)
+        }
+    }
+
+    /** Saves the user's last selected Sticky Note kind, style, and colour into Preferences. */
+    fun rememberStickyDefaults(
+        kind: com.xnotes.core.model.StickyKind,
+        style: com.xnotes.core.model.StickyStyle,
+        color: Rgba,
+    ) {
+        val p = settings.prefs
+        if (p.lastStickyKind == kind.id && p.lastStickyStyle == style.id && p.lastStickyColor == color) return
+        applyHomePreferences(p.copy(lastStickyKind = kind.id, lastStickyStyle = style.id, lastStickyColor = color))
+    }
+
+    /** Insert a new stylized [StickyNoteItem] centered on the current page and open its editor. */
+    fun insertStickyNote(
+        color: Rgba = com.xnotes.core.model.StickyNoteItem.DEFAULT_COLOR,
+        kind: com.xnotes.core.model.StickyKind = com.xnotes.core.model.StickyKind.FOLDABLE,
+        style: com.xnotes.core.model.StickyStyle = com.xnotes.core.model.StickyStyle.CLASSIC,
+    ) {
+        val index = state.currentPageIndex().coerceIn(0, state.document.pages.lastIndex)
+        val page = state.document.pages[index]
+        val w = com.xnotes.core.model.StickyNoteItem.DEFAULT_WIDTH.coerceAtMost(page.width * 0.7)
+        val h = com.xnotes.core.model.StickyNoteItem.DEFAULT_HEIGHT.coerceAtMost(page.height * 0.5)
+        val rect = Rect((page.width - w) / 2.0, (page.height - h) / 2.0, w, h)
+        val sticky = com.xnotes.core.model.StickyNoteItem(
+            rect = rect,
+            color = color,
+            stickyKind = kind,
+            stickyStyle = style,
+            measurer = textMeasurer,
+        )
+        page.items.add(sticky)
+        state.appendToCache(page, sticky)
+        history.push(AddItem(page, sticky))
+        state.document.dirty = true
+        refreshContent()
+        view.requestRender()
+        editingStickyNote = index to sticky
+    }
+
+    fun dismissStickyNoteEditor() {
+        editingStickyNote = null
+    }
+
+    fun applyStickyNoteEdit(
+        pageIndex: Int,
+        sticky: com.xnotes.core.model.StickyNoteItem,
+        newText: String,
+        newColor: Rgba,
+        newKind: com.xnotes.core.model.StickyKind = sticky.stickyKind,
+        newStyle: com.xnotes.core.model.StickyStyle = sticky.stickyStyle,
+    ) {
+        if (sticky.text != newText || sticky.color != newColor || sticky.stickyKind != newKind || sticky.stickyStyle != newStyle) {
+            val oldBounds = sticky.paintBounds()
+            val page = state.document.pages.getOrNull(pageIndex)
+            val pageBounds = page?.let { state.footprint(it) }
+            val maxAllowedH = pageBounds?.let { (it.h - 24.0).coerceAtMost(760.0) } ?: 760.0
+            val expandedRect = com.xnotes.core.history.EditStickyNote.autoExpandedRect(
+                sticky = sticky,
+                newText = newText,
+                newStyle = newStyle,
+                maxAllowedHeight = maxAllowedH,
+                pageBounds = pageBounds,
+                measurer = textMeasurer,
+            )
+            val cmd = com.xnotes.core.history.EditStickyNote(
+                sticky = sticky,
+                oldText = sticky.text,
+                newText = newText,
+                oldColor = sticky.color,
+                newColor = newColor,
+                oldKind = sticky.stickyKind,
+                newKind = newKind,
+                oldStyle = sticky.stickyStyle,
+                newStyle = newStyle,
+                oldCollapsed = sticky.collapsed,
+                oldRect = sticky.rect,
+                newRect = expandedRect,
+            )
+            cmd.redo()
+            history.push(cmd)
+            state.document.dirty = true
+            rememberStickyDefaults(newKind, newStyle, newColor)
+            page?.let { p ->
+                if (!state.isLiftedItem(sticky)) state.repairRegion(p, oldBounds.union(sticky.paintBounds()))
+            }
+            refreshContent()
+            view.requestRender()
+        }
+        editingStickyNote = null
+    }
+
+    fun setStickyNoteCollapsed(pageIndex: Int, sticky: com.xnotes.core.model.StickyNoteItem, collapsed: Boolean) {
+        if (sticky.stickyKind == com.xnotes.core.model.StickyKind.FIXED) return
+        if (sticky.collapsed == collapsed) return
+        val oldBounds = sticky.paintBounds()
+        val cmd = com.xnotes.core.history.SetStickyCollapsed(sticky, oldCollapsed = sticky.collapsed, newCollapsed = collapsed)
+        cmd.redo()
+        history.push(cmd)
+        state.document.dirty = true
+        if (collapsed) controller.clearSelection()
+        controller.animateStickyFold(pageIndex, sticky, oldBounds, sticky.paintBounds())
+        refreshContent()
+        view.requestRender()
+    }
+
+    fun toggleStickyNoteCollapsed(pageIndex: Int, sticky: com.xnotes.core.model.StickyNoteItem) =
+        setStickyNoteCollapsed(pageIndex, sticky, !sticky.collapsed)
+
+    fun clearStickyNoteStrokes(pageIndex: Int, sticky: com.xnotes.core.model.StickyNoteItem) {
+        if (sticky.strokes.isEmpty()) return
+        val before = sticky.strokes.toList()
+        val cmd = com.xnotes.core.history.ReplaceStickyStrokes(sticky, before, emptyList())
+        cmd.redo()
+        history.push(cmd)
+        state.document.dirty = true
+        state.document.pages.getOrNull(pageIndex)?.let { page ->
+            if (!state.isLiftedItem(sticky)) state.repairRegion(page, sticky.paintBounds())
+        }
+        refreshContent()
+        view.requestRender()
     }
 
     fun pasteImage() = pasteClipboardImage(null)
@@ -2924,6 +3350,27 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         isCancelled: () -> Boolean = { false },
         includeAnnotations: Boolean = true,
     ) {
+        if (canvasOpen) {
+            val inf = infiniteOrNull ?: throw com.xnotes.platform.EmptyCanvasPdfException()
+            val doc = inf.document
+            if (!com.xnotes.platform.CanvasPdfExporter.hasExportableContent(doc)) {
+                throw com.xnotes.platform.EmptyCanvasPdfException()
+            }
+            val paper = doc.background.paperColor ?: state.palette.paper
+            com.xnotes.core.model.reflowTextForPaper(doc.items, paper)
+            com.xnotes.platform.CanvasPdfExporter.export(
+                appContext,
+                doc,
+                out,
+                paperColor = paper,
+                onProgress = onProgress,
+                isCancelled = isCancelled,
+                title = title.ifEmpty { doc.title },
+                includeAnnotations = true,
+                allowEmpty = false,
+            )
+            return
+        }
         // A private PdfSource, not the live [pdfSource], which a note switch mid-export would
         // close. A plain note has no PDF and renders identically.
         val src = state.document.pdfFile?.let { com.xnotes.platform.PdfSource.create(it) }
@@ -3275,11 +3722,20 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         // The note + session writes are heavy for a big note; run them off the main thread so pressing
         // Home never freezes the UI. The process survives to finish them; the debounced autosave during
         // editing bounds any loss on an immediate hard kill.
+        if (pane == Pane.PRIMARY && isSameFileSplit) {
+            secondary?.let { sec ->
+                sec.commitText()
+                sec.flowText.endSession()
+                sec.controller.commitTextEdit()
+            }
+        }
         flushThen(showOverlay = false) {}
         flushCanvasAutosave()
         saveSession()
         saveCanvasSession()
-        secondary?.persist() // the other pane's note has to be flushed on pause too
+        if (secondary?.isMirroredPane != true) {
+            secondary?.persist() // the other pane's note has to be flushed on pause too
+        }
         if (pane == Pane.PRIMARY) {
             tabsOrNull?.persist()
             trayOrNull?.persist()
@@ -3381,6 +3837,22 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             else -> null
         }
         pageIndex = state.currentPageIndex()
+        val frac = computeScrollFraction()
+        scrollFraction = frac
+        val curDoc = state.document
+        if (lastTrackedDoc !== curDoc) {
+            lastTrackedDoc = curDoc
+            lastTrackedScrollY = state.scrollY
+            lastTrackedPageIndex = pageIndex
+        } else {
+            val movedY = !lastTrackedScrollY.isNaN() && kotlin.math.abs(state.scrollY - lastTrackedScrollY) > 1.5
+            val movedPage = lastTrackedPageIndex >= 0 && pageIndex != lastTrackedPageIndex
+            if (movedY || movedPage) {
+                lastTrackedScrollY = state.scrollY
+                lastTrackedPageIndex = pageIndex
+                scrollActivityTick++
+            }
+        }
         warmVisibleLinks(pageIndex)
         if (controller.isEditingText) editingField = controller.editingField()
         refreshTextBar()
@@ -3672,6 +4144,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         refreshView()
         refreshSearch()
         if (autosaveUri != null && state.document.dirty) scheduleAutosave()
+        syncMirrorPeer()
     }
 
     // --- side panel ---
@@ -4150,6 +4623,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     private fun readStoredNote(uri: String, name: String? = null, timing: DocumentCodec.ReadTiming? = null, ask: Boolean = false): Document? {
         val u = android.net.Uri.parse(uri)
         val kind = DocumentKind.ofName(name ?: queryDisplayName(u).orEmpty())
+        if (kind == DocumentKind.MARKDOWN) {
+            return null
+        }
         if (kind == DocumentKind.DOCX) {
             return pagesOfDocx(u)
         }
@@ -4659,7 +5135,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val w = wPx.coerceAtLeast(1)
         val h = hPx.coerceAtLeast(1)
         val surface = com.xnotes.platform.AndroidRasterSurface.create(w, h)
-        surface.fill(doc.background.paperColor ?: state.palette.paper)
+        val paper = doc.background.paperColor ?: state.palette.paper
+        com.xnotes.core.model.reflowTextForPaper(doc.items, paper)
+        surface.fill(paper)
         val bounds = doc.contentBounds()
         if (bounds != null && bounds.w > 0.0 && bounds.h > 0.0) {
             val r = surface.renderer()
@@ -4687,8 +5165,14 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             synchronized(noteThumbs) { noteThumbs.get(uri)?.let { return@withContext it } }
             val bmp = thumbCache.load(uri, generation) ?: run {
                 val doc = runCatching {
+                    val measurer = com.xnotes.platform.AndroidTextMeasurer()
+                    val localCodec = com.xnotes.format.CanvasCodec(imageCodec, measurer)
                     appContext.contentResolver.openInputStream(android.net.Uri.parse(uri))?.use {
-                        canvasCodec.read(it, imageDir)
+                        localCodec.read(it, imageDir)
+                    }?.also { loaded ->
+                        val paper = loaded.background.paperColor ?: state.palette.paper
+                        measurer.autoTextColor = { com.xnotes.core.model.autoTextColorForPaper(paper) }
+                        com.xnotes.core.model.reflowTextForPaper(loaded.items, paper)
                     }
                 }.getOrNull() ?: return@withContext null
                 doc.created?.let { createdStore.put(documentKey(uri), it) }
@@ -4718,10 +5202,10 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
 
     /** The square tile for the document at [uri], whichever kind it is; [modified] is its file's, as listed. */
     suspend fun tileThumbnail(uri: String, name: String, modified: Long): ImageBitmap? =
-        if (com.xnotes.core.util.DocumentKind.ofName(name) == com.xnotes.core.util.DocumentKind.CANVAS) {
-            canvasTileThumbnail(uri)
-        } else {
-            noteTileThumbnail(uri, name, modified)
+        when (com.xnotes.core.util.DocumentKind.ofName(name)) {
+            com.xnotes.core.util.DocumentKind.CANVAS -> canvasTileThumbnail(uri)
+            com.xnotes.core.util.DocumentKind.MARKDOWN -> null
+            else -> noteTileThumbnail(uri, name, modified)
         }
 
     /**
@@ -4818,6 +5302,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
      * with them when the document changes.
      */
     suspend fun pageThumbnail(uri: String, name: String, modified: Long): ImageBitmap? {
+        if (DocumentKind.ofName(name) == DocumentKind.MARKDOWN) return null
         val generation = thumbnailGeneration
         val key = pageThumbKey(thumbKey(uri, name, modified))
         synchronized(noteThumbs) { noteThumbs.get(key)?.let { return it } }
@@ -4828,7 +5313,15 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             val bmp = thumbCache.load(key, generation) ?: run {
                 val u = android.net.Uri.parse(uri)
                 val rendered = if (DocumentKind.ofName(name) == DocumentKind.CANVAS) {
-                    val doc = runCatching { appContext.contentResolver.openInputStream(u)?.use { canvasCodec.read(it, imageDir) } }.getOrNull()
+                    val doc = runCatching {
+                        val measurer = com.xnotes.platform.AndroidTextMeasurer()
+                        val localCodec = com.xnotes.format.CanvasCodec(imageCodec, measurer)
+                        appContext.contentResolver.openInputStream(u)?.use { localCodec.read(it, imageDir) }?.also { loaded ->
+                            val paper = loaded.background.paperColor ?: state.palette.paper
+                            measurer.autoTextColor = { com.xnotes.core.model.autoTextColorForPaper(paper) }
+                            com.xnotes.core.model.reflowTextForPaper(loaded.items, paper)
+                        }
+                    }.getOrNull()
                         ?: return@withContext null
                     try {
                         renderCanvasThumbnail(doc, (pageThumbPx * 1.414).roundToInt(), pageThumbPx)
@@ -4854,7 +5347,8 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** The first [max] pages of the note at [uri], each [heightPx] tall, for a preview's page strip; empty for a canvas. */
     suspend fun pageStrip(uri: String, name: String, max: Int, heightPx: Int): List<ImageBitmap> {
         val generation = thumbnailGeneration
-        if (DocumentKind.ofName(name) == DocumentKind.CANVAS) return emptyList()
+        val kind = DocumentKind.ofName(name)
+        if (kind == DocumentKind.CANVAS || kind == DocumentKind.MARKDOWN) return emptyList()
         return withContext(thumbDispatcher) {
             val doc = runCatching { readStoredNote(uri, name) }.getOrNull() ?: return@withContext emptyList()
             try {
@@ -5026,6 +5520,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val entry = com.xnotes.settings.RecentDoc(uri, name ?: uri.substringAfterLast('/'), System.currentTimeMillis())
         setRecents((listOf(entry) + recentDocs.filterNot { documentKey(it.uri) == key }).take(RECENT_MAX))
     }
+
+    /** Record an opened file (such as a direct `.md` reader file) in Recent. Main thread. */
+    fun recordOpenedDocument(uri: String, name: String?) = rememberOpened(uri, name)
 
     /** Forget everything in Recent. */
     fun clearRecents() = setRecents(emptyList())
@@ -5374,8 +5871,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
      */
     fun createMarkdownNoteFile(treeUri: String, parentDocId: String, rawName: String, markdown: String): String? {
         val doc = blankDocument().also { stampNewNoteDefaults(it) }
+        val normalized = com.xnotes.core.text.MarkdownMathNormalizer.normalizeAiMarkdownMath(markdown)
         doc.flow.paragraphs.addAll(
-            com.xnotes.core.text.MarkdownParser.parse(markdown, newTableDefaults.style, toolbarInk()),
+            com.xnotes.core.text.MarkdownParser.parse(normalized, newTableDefaults.style, toolbarInk()),
         )
         val layout = themedFlowLayout(doc.flow)
         fun frame() = layout.layout(doc.flow, doc.pages.map { PageBox(it.sourceWidth, it.sourceHeight) }, doc.dpi, firstPage = flowStart(doc))
@@ -5394,6 +5892,79 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val name = uniqueDocumentName(treeUri, parentDocId, rawName, com.xnotes.core.util.DocumentKind.NOTE)
         return createNoteFile(treeUri, parentDocId, name) { codec.write(doc, it) { importCancelled.get() } }
     }
+
+    /** Result of safely reading a `.md` file for the formatted reader (2 GB RAM cap + BOM strip). */
+    sealed class MarkdownReadResult {
+        data class Ok(val text: String) : MarkdownReadResult()
+        object Empty : MarkdownReadResult()
+        object TooLarge : MarkdownReadResult()
+        object Error : MarkdownReadResult()
+    }
+
+    /** Safely reads a `.md` file up to 2 MB, stripping UTF-8 BOM `\uFEFF`. IO — call off main thread. */
+    fun readMarkdownSafe(uri: String, maxBytes: Int = 2 * 1024 * 1024): MarkdownReadResult = runCatching {
+        appContext.contentResolver.openInputStream(android.net.Uri.parse(uri))?.use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                if (out.size() > maxBytes) return@use MarkdownReadResult.TooLarge
+            }
+            val text = String(out.toByteArray(), Charsets.UTF_8).removePrefix("\uFEFF")
+            if (text.isBlank()) MarkdownReadResult.Empty else MarkdownReadResult.Ok(text)
+        } ?: MarkdownReadResult.Error
+    }.getOrDefault(MarkdownReadResult.Error)
+
+    /** Copies an imported `.md` / `.markdown` file directly as a `.md` file under [parentDocId] (Item 27). IO. */
+    fun importMarkdownCopy(treeUri: String, parentDocId: String, rawName: String, sourceUri: String): String? {
+        if (isUnderTree(sourceUri, treeUri)) return sourceUri
+        val text = when (val res = readMarkdownSafe(sourceUri)) {
+            is MarkdownReadResult.Ok -> res.text
+            MarkdownReadResult.Empty -> ""
+            else -> return null
+        }
+        val safeStem = rawName
+            .replace(Regex("(?i)\\.(md|markdown)$"), "")
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim()
+            .trim('.')
+            .ifBlank { "Notes" }
+        val name = uniqueDocumentName(treeUri, parentDocId, safeStem, com.xnotes.core.util.DocumentKind.MARKDOWN)
+        return createNoteFile(treeUri, parentDocId, name, "text/markdown") { out ->
+            out.write(text.toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    /**
+     * Converts a stored `.md` file at [mdUri] into a new editable `.xnote` file in the same parent
+     * folder (leaving the original `.md` untouched). Returns `(newNoteUri, actualNoteName)` or null.
+     */
+    suspend fun convertMarkdownFileToNote(mdUri: String): Pair<String, String>? {
+        val root = browseRoot ?: run {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { useInternalStorage() }
+            browseRoot
+        } ?: return null
+        val created = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val mdText = readMarkdown(mdUri) ?: return@withContext null
+            val displayName = queryDisplayName(android.net.Uri.parse(mdUri)).orEmpty()
+            val stem = DocumentKind.stripSuffix(displayName).ifBlank { "Notes" }
+            val parentId = parentDocIdOf(mdUri) ?: lastExplorerFolderDocId ?: browseRootDocId(root)
+            val uri = createMarkdownNoteFile(root, parentId, stem, mdText) ?: return@withContext null
+            val actualName = queryDisplayName(android.net.Uri.parse(uri)) ?: "$stem.xnote"
+            uri to actualName
+        }
+        if (created != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                treeVersion++
+            }
+        }
+        return created
+    }
+
+    /** Resolves parent folder DocId of a workspace document URI (for `.md` reader actions). IO. */
+    fun parentFolderDocIdFor(uri: String): String? = parentDocIdOf(uri)
 
     /** The text of the markdown file at [uri], or null when it cannot be read or is too big to be one. IO. */
     private fun readMarkdown(uri: String): String? = runCatching {
@@ -5547,7 +6118,13 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             importDocxToPdf(treeUri, parentDocId, rawName, pending.uri, preferSibling = pending.fromExternal)
         } else if (pending.markdown) {
             lastImportError = null
-            readMarkdown(pending.uri)?.let { createMarkdownNoteFile(treeUri, parentDocId, rawName, it) }
+            if (pending.fromExternal) {
+                // Keep external "Open with / Share" behavior clean & safe (converts to .xnote).
+                readMarkdown(pending.uri)?.let { createMarkdownNoteFile(treeUri, parentDocId, rawName, it) }
+            } else {
+                // In-app Import copies .md directly as .md inside the current folder (Item 27).
+                importMarkdownCopy(treeUri, parentDocId, rawName, pending.uri)
+            }
         } else if (asPdf && isUnderTree(pending.uri, treeUri)) {
             lastImportError = null
             pending.uri // already a PDF in the folder: there is nothing to copy
@@ -5608,6 +6185,9 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                     if (item.docx) {
                         val made = importDocxToPdf(treeUri, parentDocId, item.defaultName, item.uri)
                         if (made != null) done++
+                    } else if (item.markdown) {
+                        val made = importMarkdownCopy(treeUri, parentDocId, item.defaultName, item.uri)
+                        if (made != null) done++
                     } else if (asPdf && isUnderTree(item.uri, treeUri)) {
                         done++ // already a PDF in the folder: there is nothing to copy
                     } else {
@@ -5650,6 +6230,26 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             importCancelled.set(false)
             val name = withContext(Dispatchers.IO) { queryDisplayName(android.net.Uri.parse(uri)) }.orEmpty()
             val kind = DocumentKind.ofName(name)
+            if (kind == DocumentKind.MARKDOWN) {
+                busyWith = R.string.converting_to_note
+                importing = true
+                val made = try {
+                    convertMarkdownFileToNote(uri)
+                } finally {
+                    importing = false
+                    busyWith = null
+                }
+                if (made != null) {
+                    message = appContext.getString(R.string.md_viewer_converted_xnote, made.second)
+                    onDone(made.first)
+                } else if (!importCancelled.get()) {
+                    message = appContext.getString(R.string.md_viewer_err_convert)
+                    onDone(null)
+                } else {
+                    onDone(null)
+                }
+                return@launch
+            }
             if (kind == DocumentKind.DOCX) {
                 busyWith = R.string.converting_docx
                 importing = true
@@ -5693,7 +6293,14 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     /** [convertDocument]'s work; [version] is as for [noteToMake], which throws for the user to be asked. IO. */
-    private fun convertFile(root: String, uri: String, name: String, toPdf: Boolean, version: PdfVersion?): String? {
+    private fun convertFile(
+        root: String,
+        uri: String,
+        name: String,
+        toPdf: Boolean,
+        version: PdfVersion?,
+        isCancelled: () -> Boolean = { importCancelled.get() },
+    ): String? {
         val parentId = parentDocIdOf(uri) ?: return null
         val kind = if (toPdf) DocumentKind.PDF else DocumentKind.NOTE
         val newName = uniqueDocumentName(root, parentId, DocumentKind.stripSuffix(name), kind)
@@ -5705,7 +6312,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                 val note = java.io.File.createTempFile("note", ".xnote", saveTmpDir)
                 try {
                     java.io.FileOutputStream(note).use { copyFileTo(uri, it) }
-                    exportNoteFile(note, newName, made, isCancelled = { importCancelled.get() })
+                    exportNoteFile(note, newName, made, isCancelled = isCancelled)
                 } finally {
                     note.delete()
                 }
@@ -5713,7 +6320,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                 com.xnotes.platform.PdfExports.hold(uri) // no export of it while its note is read out
                 com.xnotes.platform.PdfExports.locked(uri) { noteOfPdf(uri, made, version) }
             }
-            if (!whole || importCancelled.get()) return null
+            if (!whole || isCancelled()) return null
             val oldModified = stampOf(uri)?.modified ?: -1L
             newUri = createNoteFile(root, parentId, newName, if (toPdf) PDF_MIME else "application/octet-stream") { out ->
                 java.io.FileInputStream(made).use { it.copyTo(out, copyBuffer) }
@@ -5721,15 +6328,21 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             // All that is remembered about the file goes to the new one, and then the old one goes.
             runCatching { moveItemColor(root, parentId, name, newName) }
             carryTileAcross(uri, name, oldModified, newUri, newName)
-            if (state.document.path == uri) {
-                state.document.path = newUri
-                state.document.displayName = newName
-                if (autosaveUri == uri) autosaveUri = newUri
+            val landedUri = newUri
+            onMain {
+                for (pane in listOfNotNull(this, secondary)) {
+                    if (pane.state.document.path == uri || pane.state.document.path?.let { isSameDocument(it, uri) } == true) {
+                        pane.state.document.path = landedUri
+                        pane.state.document.displayName = newName
+                        if (pane.autosaveUri == uri) pane.autosaveUri = landedUri
+                        pane.title = pane.state.document.title
+                    }
+                }
             }
-            onDocumentMoved(uri, newUri, newName)
-            com.xnotes.platform.PdfExports.fresh(newUri) // a new PDF's pages are level with its note; a note has none to draw
+            onDocumentMoved(uri, landedUri, newName)
+            com.xnotes.platform.PdfExports.fresh(landedUri) // a new PDF's pages are level with its note; a note has none to draw
             runCatching { android.provider.DocumentsContract.deleteDocument(appContext.contentResolver, android.net.Uri.parse(uri)) }
-            return newUri
+            return landedUri
         } finally {
             made.delete()
             if (!toPdf) {
@@ -5737,6 +6350,515 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                 newUri?.let { com.xnotes.platform.PdfExports.release(it) }
             }
         }
+    }
+
+    data class BatchConvertProgress(
+        val currentIndex: Int,
+        val total: Int,
+        val currentName: String,
+        val succeeded: Int,
+        val failed: Int,
+    )
+
+    data class BatchConvertResult(
+        val total: Int,
+        val succeeded: Int,
+        val failed: Int,
+        val cancelled: Boolean,
+        val failedNames: List<String> = emptyList(),
+    )
+
+    /**
+     * Scans the entire workspace for legacy `.xnote` files, skipping hidden directories (e.g. `.xnote`, `.trash`). IO.
+     */
+    fun scanWorkspaceXnotes(treeUri: String): List<Pair<String, String>> {
+        val tree = android.net.Uri.parse(treeUri)
+        val rootId = runCatching { browseRootDocId(treeUri) }.getOrNull() ?: return emptyList()
+        val found = ArrayList<Pair<String, String>>()
+        val queue = java.util.ArrayDeque<String>().apply { add(rootId) }
+        val visited = HashSet<String>().apply { add(rootId) }
+        val resolver = appContext.contentResolver
+
+        while (queue.isNotEmpty()) {
+            val dirId = queue.removeFirst()
+            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(tree, dirId)
+            runCatching {
+                resolver.query(
+                    childrenUri,
+                    arrayOf(
+                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    ),
+                    null, null, null,
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getString(0) ?: continue
+                        val name = c.getString(1) ?: continue
+                        val mime = c.getString(2).orEmpty()
+                        if (mime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (!name.startsWith(".") && visited.add(id)) queue.add(id)
+                        } else if (!name.startsWith(".") && DocumentKind.ofName(name) == DocumentKind.NOTE) {
+                            val uri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, id).toString()
+                            found.add(uri to name)
+                        }
+                    }
+                }
+            }
+        }
+        return found
+    }
+
+    /**
+     * Sequentially converts all `.xnote` files in the workspace into editable `.pdf` (`XnotesPdf`)
+     * files one by one (2 GB RAM safe), catching per-file errors cleanly and supporting mid-batch cancel.
+     */
+    suspend fun batchConvertXnotesToPdf(
+        cancelled: () -> Boolean,
+        onProgress: (BatchConvertProgress) -> Unit,
+    ): BatchConvertResult {
+        val root = browseRoot ?: return BatchConvertResult(0, 0, 0, false)
+        // Flush any in-flight save in BOTH primary & secondary Split View panes (Item 16)
+        // and free clean parked tabs before heavy PDFBox work on 2 GB devices.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            for (pane in listOfNotNull(this@Editor, secondary)) {
+                if (!pane.isMirroredPane && pane.noteOpen && !pane.canvasOpen && pane.state.document.dirty && pane.autosaveUri != null) {
+                    pane.flushAutosave()
+                }
+                pane.noteWriteJob?.join()
+            }
+            tabsOrNull?.trim()
+        }
+        val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val files = scanWorkspaceXnotes(root)
+            if (files.isEmpty()) return@withContext BatchConvertResult(0, 0, 0, false)
+            var succeeded = 0
+            var failed = 0
+            val failedNames = ArrayList<String>()
+            for ((index, pair) in files.withIndex()) {
+                if (cancelled()) {
+                    return@withContext BatchConvertResult(files.size, succeeded, failed, cancelled = true, failedNames = failedNames)
+                }
+                val (uri, name) = pair
+                onProgress(BatchConvertProgress(index + 1, files.size, name, succeeded, failed))
+                val ok = runCatching {
+                    convertFile(root, uri, name, toPdf = true, version = null, isCancelled = cancelled) != null
+                }.getOrDefault(false)
+                if (cancelled()) {
+                    return@withContext BatchConvertResult(files.size, succeeded, failed, cancelled = true, failedNames = failedNames)
+                }
+                if (ok) {
+                    succeeded++
+                } else {
+                    failed++
+                    failedNames.add(name)
+                }
+            }
+            BatchConvertResult(files.size, succeeded, failed, cancelled = false, failedNames = failedNames)
+        }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            invalidateDriveSyncCaches()
+        }
+        return result
+    }
+
+    /** Last folder visited in the Backstage explorer (used as default target when saving AI Study files). */
+    @Volatile
+    var lastExplorerFolderDocId: String? = null
+
+    /**
+     * Flushes any unsaved edits of currently open paged notes or canvases whose URI matches [uris],
+     * waiting for the background SAF write to land so Markdown extraction always reads fresh data.
+     */
+    suspend fun flushOpenIfMatching(uris: Collection<String>) {
+        if (uris.isEmpty()) return
+        val targets = uris.mapTo(HashSet()) { com.xnotes.platform.PdfExports.keyOf(it) }
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            for (pane in listOfNotNull(this@Editor, secondary)) {
+                val noteUri = pane.autosaveUri ?: pane.state.document.path
+                if (pane.noteOpen && !pane.canvasOpen && noteUri != null &&
+                    com.xnotes.platform.PdfExports.keyOf(noteUri) in targets
+                ) {
+                    if (!pane.isMirroredPane && pane.state.document.dirty) pane.flushAutosave()
+                    pane.noteWriteJob?.join()
+                }
+                val canvasUri = pane.canvasAutosaveUri ?: pane.infiniteOrNull?.document?.path
+                if (pane.noteOpen && pane.canvasOpen && canvasUri != null &&
+                    com.xnotes.platform.PdfExports.keyOf(canvasUri) in targets
+                ) {
+                    if (pane.infiniteOrNull?.document?.dirty == true) pane.flushCanvasAutosave()
+                    pane.canvasWriteJob?.join()
+                }
+            }
+        }
+    }
+
+    /** Returns a [DocumentMarkdownExtractor.SourceSpec] for the document currently open in this pane, or null if unsaved. */
+    fun currentOpenSourceSpec(): com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec? {
+        if (!noteOpen) return null
+        return if (canvasOpen) {
+            val uri = canvasAutosaveUri ?: infiniteOrNull?.document?.path ?: return null
+            val rawName = infiniteOrNull?.document?.displayName
+                ?: queryDisplayName(android.net.Uri.parse(uri))
+                ?: com.xnotes.core.util.DocumentKind.withSuffix(
+                    infiniteOrNull?.document?.title ?: "Canvas",
+                    com.xnotes.core.util.DocumentKind.CANVAS,
+                )
+            com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                uri = uri,
+                name = rawName,
+                parentDocId = parentDocIdOf(uri),
+            )
+        } else {
+            val uri = autosaveUri ?: state.document.path ?: return null
+            val rawName = state.document.displayName
+                ?: queryDisplayName(android.net.Uri.parse(uri))
+                ?: com.xnotes.core.util.DocumentKind.withSuffix(
+                    state.document.title,
+                    if (openIsPdf) com.xnotes.core.util.DocumentKind.PDF else com.xnotes.core.util.DocumentKind.NOTE,
+                )
+            com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                uri = uri,
+                name = rawName,
+                parentDocId = parentDocIdOf(uri),
+            )
+        }
+    }
+
+    /** 1-based current page index & total page count of the open paged document (null for infinite canvas / closed). */
+    fun currentOpenPageInfo(): Pair<Int, Int>? {
+        if (!noteOpen || canvasOpen) return null
+        val total = state.document.pages.size
+        if (total <= 0) return null
+        val cur = (state.currentPageIndex() + 1).coerceIn(1, total)
+        return cur to total
+    }
+
+    /**
+     * Resolves the default target folder `(parentDocId, folderDisplayName)` for saving generated
+     * AI Study PDFs (Item 6): prefers the source document's parent folder inside the workspace,
+     * falling back to `lastExplorerFolderDocId` and then the workspace root.
+     */
+    fun resolveStudySaveFolder(sources: List<com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec>): Pair<String?, String?> {
+        val root = browseRoot ?: return null to null
+        val rootId = runCatching { browseRootDocId(root) }.getOrNull() ?: return null to null
+        val tree = android.net.Uri.parse(root)
+        val firstSrc = sources.firstOrNull()
+        val sourceParent = firstSrc?.parentDocId?.takeIf { it.isNotBlank() }
+            ?: firstSrc?.uri?.takeIf { isUnderTree(it, root) }?.let { uri ->
+                parentDocIdOf(uri) ?: runCatching {
+                    val docId = android.provider.DocumentsContract.getDocumentId(android.net.Uri.parse(uri))
+                    if (rootId.endsWith(":") && docId.startsWith(rootId) && '/' !in docId) rootId else null
+                }.getOrNull()
+            }
+        val targetId = sourceParent?.takeIf {
+            it == rootId || it.startsWith("$rootId/") || (rootId.endsWith(":") && it.startsWith(rootId))
+        } ?: lastExplorerFolderDocId ?: rootId
+        val folderName = if (targetId == rootId) {
+            queryDisplayName(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, rootId)) ?: "Workspace"
+        } else {
+            queryDisplayName(android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, targetId))
+                ?: targetId.substringAfterLast('/')
+        }
+        return targetId to folderName
+    }
+
+    /** Real Android text measurer used for Mind Map & Summary card layout measurement. */
+    val studyTextMeasurer: com.xnotes.core.pal.TextMeasurer get() = textMeasurer
+
+    /** True when this pane has an editable paged note open where Study pages can be inserted directly. */
+    val canInsertStudyPages: Boolean get() = noteOpen && !canvasOpen && !readOnly
+
+    /** Current page dimensions (for sizing inserted Summary cards cleanly to match the open note). */
+    fun currentPageDimensions(): Pair<Double, Double> {
+        val page = state.document.pages.getOrNull(state.currentPageIndex()) ?: state.document.pages.firstOrNull()
+        return if (page != null) page.sourceWidth to page.sourceHeight else 841.89 to 1190.55
+    }
+
+    val studyImageDir: java.io.File get() = imageDir
+
+    /**
+     * Builds a fresh paged [Document] from Markdown summary text using `MarkdownParser` (or visual
+     * summary cards + `ImageItem`s when inline ```svg blocks or `[figure:...]` PDF crops are present),
+     * fitting tables and adding as many pages as the content needs.
+     */
+    fun buildSummaryDocument(
+        markdown: String,
+        sourceSpecs: List<com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec> = emptyList(),
+    ): Document {
+        val doc = blankDocument().also { stampNewNoteDefaults(it) }
+        if (com.xnotes.platform.InlineSvgRenderer.containsVisualSegments(markdown)) {
+            val basePage = doc.pages.firstOrNull()
+            val pw = basePage?.sourceWidth ?: 841.89
+            val ph = basePage?.sourceHeight ?: 1190.55
+            val visualPages = com.xnotes.platform.MindMapCanvasBuilder.buildSummaryPages(
+                markdown = markdown,
+                pageWidth = pw,
+                pageHeight = ph,
+                measurer = studyTextMeasurer,
+                imageDir = imageDir,
+                figureResolver = { tag, maxW ->
+                    com.xnotes.platform.PdfFigureCropper.cropToImageItem(
+                        context = appContext,
+                        sources = sourceSpecs,
+                        tag = tag,
+                        targetDir = imageDir,
+                        maxDisplayWidth = maxW,
+                    )
+                },
+            )
+            doc.pages.clear()
+            doc.pages.addAll(visualPages)
+            return doc
+        }
+        val normalized = com.xnotes.core.text.MarkdownMathNormalizer.normalizeAiMarkdownMath(markdown)
+        doc.flow.paragraphs.addAll(
+            com.xnotes.core.text.MarkdownParser.parse(normalized, newTableDefaults.style, toolbarInk()),
+        )
+        val layout = themedFlowLayout(doc.flow)
+        fun frame() = layout.layout(doc.flow, doc.pages.map { PageBox(it.sourceWidth, it.sourceHeight) }, doc.dpi, firstPage = flowStart(doc))
+        frame().pages.firstOrNull()?.contentRect?.w?.let { width ->
+            for (b in CellIndex(doc.flow.paragraphs).tables) b.table.widths = layout.fitColumns(doc.flow, b.table, width)
+        }
+        var extra = frame().extraPagesNeeded
+        var passes = 0
+        while (extra > 0 && passes++ < MARKDOWN_PAGE_PASSES) {
+            repeat(extra) {
+                val (w, h) = doc.blankPageSize(doc.pages.lastOrNull())
+                doc.pages.add(Page(w, h))
+            }
+            extra = frame().extraPagesNeeded
+        }
+        return doc
+    }
+
+    /** Builds a fresh paged [Document] whose page is the auto-sized Mind Map poster [page]. */
+    fun buildMindMapDocument(page: Page, title: String): Document {
+        val doc = blankDocument().also { stampNewNoteDefaults(it) }
+        doc.displayName = title
+        doc.pages.clear()
+        doc.pages.add(page)
+        doc.bookmarks.add(Bookmark(0, title))
+        return doc
+    }
+
+    /**
+     * Saves a generated Study [Document] (Summary or Mind Map) as an editable `.pdf` (`XnotesPdf`)
+     * file in the workspace (Gate 0 Rule 5), so it stays 100% editable inside AllamNotes AND
+     * automatically syncs with Google Drive. Returns the created SAF URI, or null on failure.
+     */
+    suspend fun saveStudyDocumentAsPdf(
+        rawName: String,
+        doc: Document,
+        targetParentDocId: String? = null,
+    ): Pair<String, String>? {
+        val root = browseRoot ?: run {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { useInternalStorage() }
+            browseRoot
+        } ?: return null
+        val parentDocId = targetParentDocId ?: lastExplorerFolderDocId ?: browseRootDocId(root)
+        val created = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val safeRawName = rawName
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim()
+                .trim('.')
+                .ifBlank { "Study Notes" }
+            val pdfName = uniqueDocumentName(root, parentDocId, safeRawName, com.xnotes.core.util.DocumentKind.PDF)
+            val tmpPdf = java.io.File.createTempFile("study", ".pdf", saveTmpDir)
+            try {
+                if (!writeXnotesPdf(doc, pdfName, tmpPdf)) return@withContext null
+                val uri = createNoteFile(root, parentDocId, pdfName, PDF_MIME) { out ->
+                    java.io.FileInputStream(tmpPdf).use { input -> input.copyTo(out, 64 * 1024) }
+                } ?: return@withContext null
+                uri to pdfName
+            } finally {
+                tmpPdf.delete()
+            }
+        }
+        if (created != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                treeVersion++
+            }
+        }
+        return created
+    }
+
+    /**
+     * Saves an already-generated `.pdf` [sourceFile] (such as an MCQ Exam or Mistakes Bank PDF)
+     * directly into the current workspace folder with a conflict-free name so it participates
+     * automatically in Google Drive Sync per Gate 0. Returns `(safUri, actualFileName)` or null.
+     */
+    suspend fun saveRawPdfToCurrentFolder(
+        rawName: String,
+        sourceFile: java.io.File,
+        targetParentDocId: String? = null,
+    ): Pair<String, String>? {
+        val root = browseRoot ?: run {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { useInternalStorage() }
+            browseRoot
+        } ?: return null
+        val parentDocId = targetParentDocId ?: lastExplorerFolderDocId ?: browseRootDocId(root)
+        val created = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val safeRawName = rawName
+                .replace(Regex("(?i)\\.pdf$"), "")
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim()
+                .trim('.')
+                .ifBlank { "MCQ Exam" }
+            val pdfName = uniqueDocumentName(root, parentDocId, safeRawName, com.xnotes.core.util.DocumentKind.PDF)
+            val uri = createNoteFile(root, parentDocId, pdfName, PDF_MIME) { out ->
+                java.io.FileInputStream(sourceFile).use { input -> input.copyTo(out, 64 * 1024) }
+            } ?: return@withContext null
+            uri to pdfName
+        }
+        if (created != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                treeVersion++
+            }
+        }
+        return created
+    }
+
+    /**
+     * Applies pre-rasterized visual margin items (diagram [ImageItem], [StickyNoteItem], and
+     * optional sticker [ImageItem]) to this open paged document on the Main thread, widening
+     * document margins when needed and marking the document dirty for autosave + live render.
+     */
+    fun applyVisualMarginPlan(
+        side: com.xnotes.core.model.PageEdge,
+        marginFraction: Double,
+        pagePlacements: List<com.xnotes.platform.PreparedMarginPage>,
+        skipPagesWithExistingMarginContent: Boolean = true,
+    ): com.xnotes.platform.MarginApplySummary {
+        if (!noteOpen || canvasOpen || readOnly) return com.xnotes.platform.MarginApplySummary(0, 0)
+        val doc = state.document
+        val currentFrac = doc.margins.edge(side) ?: 0.0
+        if (currentFrac < marginFraction) {
+            setDocumentMargins(doc.margins.withEdge(side, marginFraction))
+        }
+        var applied = 0
+        var skipped = 0
+        for (placement in pagePlacements) {
+            val page = doc.pages.getOrNull(placement.pageIndex) ?: continue
+            if (skipPagesWithExistingMarginContent &&
+                com.xnotes.platform.AiMarginApplier.pageHasMarginContent(page, side)
+            ) {
+                skipped++
+                continue
+            }
+            val layout = com.xnotes.platform.AiMarginApplier.computeMarginLayout(
+                pageWidth = page.width,
+                pageHeight = page.height,
+                sourceWidth = page.sourceWidth,
+                side = side,
+                marginFraction = marginFraction,
+                hasDiagram = placement.diagramImage != null,
+                diagramAspect = placement.diagramAspect,
+                stickyRequiredHeight = placement.stickyRequiredHeight,
+                hasSticker = placement.stickerImage != null,
+            )
+            placement.diagramImage?.let { imgData ->
+                layout.diagramRect?.let { rect ->
+                    page.items.add(ImageItem(image = imgData, rect = rect))
+                }
+            }
+            val sticky = com.xnotes.core.model.StickyNoteItem(
+                rect = layout.stickyRect,
+                color = com.xnotes.core.model.StickyNoteItem.aiTintFor(placement.stickyStyle),
+                text = placement.fullMarkdown,
+                collapsed = false,
+                stickyKind = placement.stickyKind,
+                stickyStyle = placement.stickyStyle,
+                measurer = textMeasurer,
+            )
+            page.items.add(sticky)
+            placement.stickerImage?.let { stickerData ->
+                layout.stickerRect?.let { rect ->
+                    page.items.add(ImageItem(image = stickerData, rect = rect))
+                }
+            }
+            state.invalidatePage(page)
+            applied++
+        }
+        if (applied > 0) {
+            doc.dirty = true
+            refreshContent()
+            view.requestRender()
+        }
+        return com.xnotes.platform.MarginApplySummary(appliedPages = applied, skippedPages = skipped)
+    }
+
+    /**
+     * Saves a generated Study [Document] (Summary or Mind Map) as a native local `.xnote` file
+     * inside [targetParentDocId] (Item 24 — local-only per Gate 0; never uploaded to Drive).
+     * Returns `(safUri, actualFileName)` or null on failure.
+     */
+    suspend fun saveStudyDocumentAsNote(
+        rawName: String,
+        doc: Document,
+        targetParentDocId: String? = null,
+    ): Pair<String, String>? {
+        val root = browseRoot ?: run {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { useInternalStorage() }
+            browseRoot
+        } ?: return null
+        val parentDocId = targetParentDocId ?: lastExplorerFolderDocId ?: browseRootDocId(root)
+        val created = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val safeRawName = rawName
+                .replace(Regex("(?i)\\.(xnote|pdf)$"), "")
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim()
+                .trim('.')
+                .ifBlank { "Study Notes" }
+            val noteName = uniqueDocumentName(root, parentDocId, safeRawName, com.xnotes.core.util.DocumentKind.NOTE)
+            val uri = createNoteFile(root, parentDocId, noteName) { out ->
+                codec.write(doc, out)
+            } ?: return@withContext null
+            uri to noteName
+        }
+        if (created != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                treeVersion++
+            }
+        }
+        return created
+    }
+
+    /**
+     * Saves a generated Study [com.xnotes.core.infinite.InfiniteDocument] (e.g. a Mind Map) as a
+     * native `.xcanvas` infinite board inside [targetParentDocId] (Item 24 Phase 2).
+     * Per Gate 0, `.xcanvas` files sync one-way to Drive as derived `.pdf` files.
+     * Returns `(safUri, actualFileName)` or null on failure.
+     */
+    suspend fun saveStudyDocumentAsCanvas(
+        rawName: String,
+        doc: com.xnotes.core.infinite.InfiniteDocument,
+        targetParentDocId: String? = null,
+    ): Pair<String, String>? {
+        val root = browseRoot ?: run {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { useInternalStorage() }
+            browseRoot
+        } ?: return null
+        val parentDocId = targetParentDocId ?: lastExplorerFolderDocId ?: browseRootDocId(root)
+        val created = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val safeRawName = rawName
+                .replace(Regex("(?i)\\.(xnote|xcanvas|pdf)$"), "")
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim()
+                .trim('.')
+                .ifBlank { "Mind Map" }
+            val canvasName = uniqueDocumentName(root, parentDocId, safeRawName, com.xnotes.core.util.DocumentKind.CANVAS)
+            val uri = createNoteFile(root, parentDocId, canvasName) { out ->
+                canvasCodec.write(doc, out)
+            } ?: return@withContext null
+            uri to canvasName
+        }
+        if (created != null) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                treeVersion++
+            }
+        }
+        return created
     }
 
     /**
@@ -5784,28 +6906,147 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         }
     }
 
-    /** Renames a document (file or folder) to [newName]; follows the open note. IO, call off-thread. */
+    /** Renames a document (file or folder) to [newName]; follows the open note and syncs Drive links. */
     fun renameDocument(docUri: String, newName: String): Boolean {
+        val oldUriObj = android.net.Uri.parse(docUri)
+        val oldDocId = runCatching { android.provider.DocumentsContract.getDocumentId(oldUriObj) }.getOrNull()
+        val store = com.xnotes.platform.DriveSyncStore.get(appContext)
+        // Check DriveSyncStore mapping BEFORE performing the SAF rename.
+        val hadFileLink = oldDocId?.let { store.getFileLink(it) }
+        val hadFolderLink = oldDocId?.let { store.getFolderLink(it) }
+        val hadDescendants = oldDocId != null && hadFolderLink == null && store.hasLinkedDescendants(oldDocId)
+
         val result = runCatching {
-            android.provider.DocumentsContract.renameDocument(appContext.contentResolver, android.net.Uri.parse(docUri), newName)
+            android.provider.DocumentsContract.renameDocument(appContext.contentResolver, oldUriObj, newName)
         }
         if (result.isFailure) return false
-        val resultUri = result.getOrNull()?.toString() ?: docUri
+        val resultUriObj = result.getOrNull() ?: oldUriObj
+        val resultUri = resultUriObj.toString()
+        val actualName = queryDisplayName(resultUriObj)?.takeIf { it.isNotBlank() } ?: newName
+        val newDocId = runCatching { android.provider.DocumentsContract.getDocumentId(resultUriObj) }.getOrNull() ?: oldDocId
+
+        if (oldDocId != null && newDocId != null && (hadFileLink != null || hadFolderLink != null || hadDescendants)) {
+            val now = System.currentTimeMillis()
+            if (hadFileLink != null) {
+                store.renameFileLink(oldDocId, newDocId, actualName, now, markPendingRemote = true)
+            }
+            if (hadFolderLink != null || hadDescendants) {
+                store.renameFolderLinkAndDescendants(oldDocId, newDocId, actualName, now, markPendingRemote = true)
+            }
+        }
+
         if (state.document.path == docUri) {
             state.document.path = resultUri
-            state.document.displayName = newName
+            state.document.displayName = actualName
             if (autosaveUri == docUri) autosaveUri = resultUri
             title = state.document.title
         }
-        onDocumentMoved(docUri, resultUri, newName)
+        onDocumentMoved(docUri, resultUri, actualName)
         return true
+    }
+
+    /** Runs [block] synchronously when already on Main, or posts it to Main.immediate otherwise. */
+    private fun onMain(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            block()
+        } else {
+            autosaveScope.launch(kotlinx.coroutines.Dispatchers.Main.immediate) { block() }
+        }
+    }
+
+    /** Rewrites a descendant file URI when its ancestor folder moved/renamed from [oldFolderUri] to [newFolderUri]. */
+    internal fun followDescendantUri(uri: String, oldFolderUri: String, newFolderUri: String): String? {
+        val tree = browseRoot?.let { android.net.Uri.parse(it) } ?: return null
+        val from = documentKey(oldFolderUri)
+        val to = documentKey(newFolderUri)
+        val curKey = documentKey(uri)
+        val movedKey = com.xnotes.core.util.DocKeys.moved(curKey, from, to) ?: return null
+        if (movedKey == curKey) return null
+        return android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, movedKey.substringAfter('|')).toString()
+    }
+
+    /** Follows a local file/folder rename or move applied remotely by Google Drive sync across both Split View panes. Main thread. */
+    fun handleDriveLocalRename(oldUri: String, newUri: String, newName: String) {
+        for (pane in listOfNotNull(this, secondary)) {
+            val cur = pane.shownUri ?: continue
+            when {
+                cur == oldUri || isSameDocument(cur, oldUri) -> pane.followMove(cur, newUri, newName)
+                else -> followDescendantUri(cur, oldUri, newUri)?.let { moved ->
+                    pane.followMove(cur, moved, null)
+                }
+            }
+        }
+        onDocumentMoved(oldUri, newUri, newName)
+    }
+
+    /**
+     * Invalidates cached stamps/thumbnails AND unloads/reloads any open or parked Tab (including
+     * Split View panes) after Drive sync replaces a local PDF's bytes. Main thread.
+     */
+    fun handleDriveLocalContentUpdated(docUri: String) {
+        com.xnotes.platform.PdfExports.gone(docUri)
+        knownStamps.keys.filter { it == docUri || isSameDocument(it, docUri) }.forEach { knownStamps.remove(it) }
+        knownEntries.keys.filter { it == docUri || isSameDocument(it, docUri) }.forEach { knownEntries.remove(it) }
+        knownEnds.keys.filter { it == docUri || isSameDocument(it, docUri) }.forEach { knownEnds.remove(it) }
+        pdfTails.keys.filter { it == docUri || isSameDocument(it, docUri) }.forEach { pdfTails.remove(it) }
+        invalidateThumb(docUri)
+        val tabs = tabsOrNull
+        if (tabs != null) {
+            tabs.contentReplaced(docUri)
+        } else {
+            val matches: (String) -> Boolean = { it == docUri || isSameDocument(it, docUri) }
+            if (isSameFileSplit && shownUri?.let(matches) == true) detachSameFileMirror()
+            for (pane in listOfNotNull(this, secondary)) {
+                pane.forgetFile(matches)
+            }
+        }
+    }
+
+    /** Clears Explorer directory caches and bumps [treeVersion] after a Drive sync finishes. Main thread. */
+    fun invalidateDriveSyncCaches() {
+        browseCache.clear()
+        treeVersion++
+    }
+
+    /**
+     * Moves a local file or folder to the app's Trash during Google Drive sync (falling back to
+     * permanent deletion only when Trash is disabled or unsupported by the SAF provider).
+     * Ensures all OpenTabs / Compose state mutations happen strictly on Dispatchers.Main.
+     */
+    suspend fun trashDocumentForSync(
+        treeUri: String,
+        docId: String,
+        parentDocId: String,
+        name: String,
+        isDir: Boolean,
+        useTrash: Boolean,
+    ): Boolean {
+        val tree = android.net.Uri.parse(treeUri)
+        val docUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, docId).toString()
+        // Detach any open/parked tab on Main BEFORE mutating the file on IO so autosave never races.
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+            detachIfOpen(docUri)
+        }
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            if (useTrash) {
+                val entry = BrowseEntry(
+                    name = name,
+                    documentUri = docUri,
+                    isDir = isDir,
+                    parentDocId = parentDocId,
+                )
+                val (trashed, _) = trashEntries(treeUri, listOf(entry))
+                if (trashed.isNotEmpty()) return@withContext true
+            }
+            deleteDocument(docUri)
+        }
     }
 
     /** Carry everything keyed by a document's identity across a rename or move; [newName] is set for a rename. */
     private fun onDocumentMoved(oldUri: String, newUri: String, newName: String? = null) {
         val from = documentKey(oldUri)
         val to = documentKey(newUri)
-        tabsOrNull?.moved(oldUri, newUri, newName)
+        onMain { tabsOrNull?.moved(oldUri, newUri, newName) }
         if (oldUri != newUri) repin(oldUri, newUri)
         if (oldUri != newUri) {
             createdStore.rekeyTree(from, to)
@@ -5931,27 +7172,30 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
             val rid = runCatching { android.provider.DocumentsContract.getDocumentId(u) }.getOrNull() ?: return false
             return u.authority == auth && (rid == delId || rid.startsWith("$delId/"))
         }
-        // With tabs, every pane lets go of a deleted file, and its tab closes with nothing to save.
-        tabsOrNull?.let { tabs ->
-            for (pane in listOfNotNull(this, secondary)) pane.forgetFile(::matches)
-            tabs.deleted(::matches)
-            return
-        }
-        if (currentUri?.let { matches(it) } == true) {
-            val deleted = state.document
-            noteDebounceJob?.cancel()
-            autosaveUri = null
-            deleted.path = null
-            deleted.dirty = false
-            dirty = false
-            // Only reset to a fresh page if the deleted note is actually on screen; while on backstage
-            // (noteOpen == false) the detached buffer is left as-is so we don't pop into a blank editor.
-            autosaveScope.launch { if (state.document === deleted && noteOpen) newNote() }
+        onMain {
+            // With tabs, every pane lets go of a deleted file, and its tab closes with nothing to save.
+            tabsOrNull?.let { tabs ->
+                if (isSameFileSplit && shownUri?.let(::matches) == true) detachSameFileMirror()
+                for (pane in listOfNotNull(this, secondary)) pane.forgetFile(::matches)
+                tabs.deleted(::matches)
+                return@onMain
+            }
+            if (currentUri?.let { matches(it) } == true) {
+                val deleted = state.document
+                noteDebounceJob?.cancel()
+                autosaveUri = null
+                deleted.path = null
+                deleted.dirty = false
+                dirty = false
+                // Only reset to a fresh page if the deleted note is actually on screen; while on backstage
+                // (noteOpen == false) the detached buffer is left as-is so we don't pop into a blank editor.
+                autosaveScope.launch { if (state.document === deleted && noteOpen) newNote() }
+            }
         }
     }
 
-    /** The file the document on screen came from was deleted: it is let go of, unsaved and bound to nothing. */
-    private fun forgetFile(matches: (String) -> Boolean) {
+    /** The file the document on screen came from was deleted: it is let go of, unsaved and bound to nothing. Main thread. */
+    internal fun forgetFile(matches: (String) -> Boolean) {
         if (canvasOpen) {
             val doc = infiniteOrNull?.document ?: return
             if (doc.path?.let(matches) != true) return
@@ -5973,17 +7217,26 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     internal fun followMove(old: String, new: String, name: String?) {
         if (canvasOpen) {
             val doc = infiniteOrNull?.document ?: return
-            if (doc.path != old) return
+            val curPath = doc.path ?: return
+            if (curPath != old && !isSameDocument(curPath, old)) return
             doc.path = new
             name?.let { doc.displayName = it }
-            if (canvasAutosaveUri == old) canvasAutosaveUri = new
+            if (canvasAutosaveUri == old || canvasAutosaveUri?.let { isSameDocument(it, old) } == true) {
+                canvasAutosaveUri = new
+            }
             return
         }
-        if (state.document.path != old) return
+        val curPath = state.document.path ?: return
+        if (curPath != old && !isSameDocument(curPath, old)) return
         state.document.path = new
         name?.let { state.document.displayName = it }
-        if (autosaveUri == old) autosaveUri = new
+        if (autosaveUri == old || autosaveUri?.let { isSameDocument(it, old) } == true) {
+            autosaveUri = new
+        }
         title = state.document.title
+        if (pane == Pane.PRIMARY && isSameFileSplit) {
+            secondary?.title = state.document.title
+        }
     }
 
     /**
@@ -6136,6 +7389,11 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         val sourceParent = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, sourceParentDocId)
         val target = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, targetParentDocId)
         var uri = android.net.Uri.parse(sourceUri)
+        val oldDocId = runCatching { android.provider.DocumentsContract.getDocumentId(uri) }.getOrNull()
+        val store = com.xnotes.platform.DriveSyncStore.get(appContext)
+        val hadFileLink = if (!isDir) oldDocId?.let { store.getFileLink(it) } else null
+        val hadFolderLink = if (isDir) oldDocId?.let { store.getFolderLink(it) } else null
+        val hadDescendants = isDir && oldDocId != null && hadFolderLink == null && store.hasLinkedDescendants(oldDocId)
         val taken = childRows(tree, targetParentDocId).mapTo(HashSet()) { it.second.lowercase() }
         // The rename happens where the file is now, so the new name has to be free in both folders.
         val free = if (name.lowercase() in taken) {
@@ -6151,6 +7409,16 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         }
         // A provider may still have picked a name of its own, so the one it gave is the one kept.
         val landed = if (free != name) queryDisplayName(newUri) ?: free else name
+        val newDocId = runCatching { android.provider.DocumentsContract.getDocumentId(newUri) }.getOrNull()
+        if (oldDocId != null && newDocId != null && (hadFileLink != null || hadFolderLink != null || hadDescendants)) {
+            val now = System.currentTimeMillis()
+            if (hadFileLink != null) {
+                store.moveFileLink(oldDocId, newDocId, targetParentDocId, landed, now)
+            }
+            if (hadFolderLink != null || hadDescendants) {
+                store.moveFolderLinkAndDescendants(oldDocId, newDocId, targetParentDocId, landed, now)
+            }
+        }
         if (state.document.path == sourceUri) {
             state.document.path = newUri.toString()
             if (autosaveUri == sourceUri) autosaveUri = newUri.toString()
@@ -7439,6 +8707,10 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                 // Page count is recorded once its first thumbnail renders, just like a plain PDF.
                 com.xnotes.platform.DocMetaStore.Meta(0, false, entry.modified)
             }
+            DocumentKind.MARKDOWN -> {
+                // Markdown files open in the formatted reader directly; no ZIP/PDF manifest peek.
+                com.xnotes.platform.DocMetaStore.Meta(0, false, entry.modified)
+            }
             DocumentKind.NOTE -> {
                 val peek = peekFile(entry.documentUri, { codec.peek(it) }, { codec.peek(it) }) ?: return null
                 peek.created?.let { createdStore.put(key, it) }
@@ -7661,7 +8933,8 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** Recount Trash for the sidebar. IO. */
     fun refreshTrashCount(treeUri: String) {
         val trash = trashDir(treeUri, create = false)
-        trashCount = if (trash == null) 0 else childRows(android.net.Uri.parse(treeUri), trash).count { it.third }
+        val count = if (trash == null) 0 else childRows(android.net.Uri.parse(treeUri), trash).count { it.third }
+        onMain { trashCount = count }
     }
 
     /**
@@ -7811,10 +9084,29 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
                 if (ok && !isCancelled()) {
                     java.io.FileInputStream(tmp).use { copyStream(it, out, isCancelled) }
                     onProgress(1, 1)
+                } else if (!ok && !isCancelled()) {
+                    throw java.io.IOException("Failed to convert DOCX to PDF")
                 }
             } finally {
                 tmp.delete()
             }
+            return
+        }
+        // A Markdown document exports cleanly to a formatted PDF via MarkdownParser + PdfExporter.
+        if (com.xnotes.core.util.DocumentKind.ofName(name) == com.xnotes.core.util.DocumentKind.MARKDOWN) {
+            onProgress(0, 1)
+            val md = readMarkdown(srcUri) ?: throw java.io.IOException("Failed to read Markdown file")
+            val doc = buildSummaryDocument(md)
+            com.xnotes.platform.PdfExporter.export(
+                appContext, doc, null, out,
+                { exportPaper(doc, it) },
+                { page, r -> paintExportRuling(doc, page, r) },
+                onProgress, isCancelled,
+                flow = flowExportHooks(doc),
+                title = title.ifEmpty { doc.title },
+                headingBookmarks = settings.prefs.pdfHeadingBookmarks,
+                includeAnnotations = true,
+            )
             return
         }
         // A PDF nothing has been written on is its own export.
@@ -7857,12 +9149,17 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         title: String,
         includeAnnotations: Boolean = true,
     ) {
+        val measurer = com.xnotes.platform.AndroidTextMeasurer()
+        val localCodec = com.xnotes.format.CanvasCodec(imageCodec, measurer)
         val doc = appContext.contentResolver.openInputStream(android.net.Uri.parse(srcUri))
-            ?.use { canvasCodec.read(it, imageDir) } ?: return
+            ?.use { localCodec.read(it, imageDir) } ?: return
         try {
+            val paper = doc.background.paperColor ?: state.palette.paper
+            measurer.autoTextColor = { com.xnotes.core.model.autoTextColorForPaper(paper) }
+            com.xnotes.core.model.reflowTextForPaper(doc.items, paper)
             com.xnotes.platform.CanvasPdfExporter.export(
                 appContext, doc, out,
-                doc.background.paperColor ?: state.palette.paper,
+                paper,
                 onProgress, isCancelled,
                 title = title.ifEmpty { doc.title },
                 includeAnnotations = includeAnnotations,
@@ -7877,6 +9174,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
      * zip of every document the picks hold. A cancel, from the dialog or the caller's scope going away, discards [dest].
      */
     suspend fun exportPdfsAsync(treeUri: String, picked: List<BrowseEntry>, dest: String, includeAnnotations: Boolean = true): com.xnotes.platform.PdfBatch.Result {
+        flushOpenIfMatching(picked.map { it.documentUri })
         val cancel = java.util.concurrent.atomic.AtomicBoolean(false)
         batchCancel = cancel
         batchExport = lonePdf(picked)?.let { com.xnotes.platform.PdfBatch.Progress(0, 1, it.name, 0, 0) }
@@ -7954,6 +9252,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     private fun replaceDocument(doc: Document) {
+        if (pane == Pane.PRIMARY && isSameFileSplit) detachSameFileMirror()
         yieldPane()
         if (canvasOpen) { canvasOpen = false; canvasAutosaveUri = null }
         AudioRecording.stopFor(this) // closing the note places its recording
@@ -7971,6 +9270,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         controller.commitTextEdit()
         controller.clearSelection()
         controller.resetGestureState() // drop the outgoing note's fling/elastic so it can't bleed in
+        editingStickyNote = null
         clearPageSelection()
         state.document = doc
         rebuildPdfSource()
@@ -7987,6 +9287,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     // --- tools & colour ---
 
     fun selectTool(t: Tool) {
+        controller.dismissLoopLasso()
         // The markup tool marks a PDF's text: a note without one gets Pan, and the next with one gets it back.
         markupResting = t == Tool.MARKUP && !hasPdf
         val armed = if (markupResting) Tool.PAN else t
@@ -8197,6 +9498,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     // --- history ---
 
     fun undo() {
+        controller.dismissLoopLasso()
         flowText.flushBurst() // the open typing burst is the first thing Ctrl+Z takes back
         if (controller.isEditingLabel) controller.commitTextEdit() // and so is a label being typed
         val command = history.nextUndo
@@ -8209,6 +9511,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     fun redo() {
+        controller.dismissLoopLasso()
         flowText.flushBurst()
         if (controller.isEditingLabel) controller.commitTextEdit()
         val command = history.nextRedo
@@ -8233,10 +9536,12 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** Paints afresh the backgrounds of the pages [command]'s markups lie on; the overlay shows new ones meanwhile. */
     private fun bakeMarkups(command: Command?) {
         val touched = command?.touchedMarkups().orEmpty()
+        val peer = mirrorPeer
         for (page in touched.map { it.first }.distinct()) {
             val now = page.markups
             val added = touched.filter { (p, m) -> p === page && now.any { it === m } }.map { it.second }
             state.rebakeBackground(page, added)
+            peer?.state?.rebakeBackground(page, added)
         }
     }
 
@@ -8277,6 +9582,10 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         reshaped: List<Page> = emptyList(),
     ) {
         controller.clearSelection()
+        editingStickyNote?.let { (pi, sticky) ->
+            val page = state.document.pages.getOrNull(pi)
+            if (page == null || page.items.none { it === sticky }) editingStickyNote = null
+        }
         val pages = state.document.pages
         if (reshaped.isNotEmpty()) {
             for (page in reshaped) {
@@ -8326,6 +9635,43 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     fun prevPage() { state.goToPage(state.prevPageIndex(state.currentPageIndex())); afterView() }
     fun nextPage() { state.goToPage(state.nextPageIndex(state.currentPageIndex())); afterView() }
     fun goToPage(index: Int) { state.goToPage(index); afterView() }
+
+    /** Jump smoothly to normalized vertical scroll fraction [0f, 1f] (for SmartPageScrollbar fast scrubbing). */
+    fun scrubToFraction(fraction: Float) {
+        val f = fraction.coerceIn(0f, 1f)
+        if (!state.verticalScroll) {
+            val last = (state.document.pages.size - 1).coerceAtLeast(0)
+            val target = (f * last).roundToInt().coerceIn(0, last)
+            state.goToPage(target)
+        } else {
+            val minY = state.minScrollY()
+            val maxY = state.maxScrollY()
+            if (maxY > minY) {
+                state.scrollY = minY + (maxY - minY) * f.toDouble()
+                state.clampScroll()
+            } else {
+                val last = (state.document.pages.size - 1).coerceAtLeast(0)
+                state.goToPage((f * last).roundToInt().coerceIn(0, last))
+            }
+        }
+        afterView()
+    }
+
+    private fun computeScrollFraction(): Float {
+        if (!state.verticalScroll) {
+            val rows = state.rowRanges()
+            if (rows.size <= 1) return 0f
+            return (state.currentRow.toFloat() / (rows.size - 1).toFloat()).coerceIn(0f, 1f)
+        }
+        val minY = state.minScrollY()
+        val maxY = state.maxScrollY()
+        val span = maxY - minY
+        if (span <= 1.0) {
+            val last = (state.document.pages.size - 1).coerceAtLeast(1)
+            return (state.currentPageIndex().toFloat() / last.toFloat()).coerceIn(0f, 1f)
+        }
+        return ((state.scrollY - minY) / span).coerceIn(0.0, 1.0).toFloat()
+    }
 
     override fun toggleZoomLock() {
         zoomLocked = !zoomLocked
@@ -8419,6 +9765,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** Common tail for a side-panel page edit: re-layout, refresh the chrome, repaint. */
     private fun afterPageEdit() {
         controller.clearSelection()
+        editingStickyNote = null
         bookmarkVersion++
         state.document.dirty = true
         state.relayout()
@@ -8463,6 +9810,49 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** Insert a blank page right after [index] (sized from it) and reveal it. */
     fun insertPageAfter(index: Int) {
         goToPage(insertBlankPageAt(index + 1, index))
+    }
+
+    /**
+     * Inserts one or more generated Study pages (Mind Map poster or Summary cards) right after the
+     * current page as ONE undoable [CompositeCommand] (also syncing any Split View mirror peer,
+     * bumping [bookmarkVersion], jumping to the first inserted page, and scheduling autosave).
+     *
+     * Returns `true` if inserted into a PDF-backed `.pdf` file (where added pages stay local inside
+     * the note until Export PDF), `false` otherwise, or `null` if insertion was not possible.
+     */
+    fun insertStudyPages(pages: List<Page>, bookmarkTitle: String? = null): Boolean? {
+        if (!canInsertStudyPages || pages.isEmpty()) return null
+        val doc = state.document
+        val at = (state.currentPageIndex() + 1).coerceIn(0, doc.pages.size)
+        val cmds = ArrayList<Command>(pages.size + 1)
+        pages.forEachIndexed { idx, page ->
+            cmds.add(AddPage(doc, page, at + idx).also { it.redo() })
+        }
+        val label = bookmarkTitle?.trim()?.takeIf { it.isNotEmpty() }
+        if (label != null) {
+            val firstPage = pages.first()
+            val bmCmd = object : Command {
+                private var added: Bookmark? = null
+                override fun redo() {
+                    val pageIdx = doc.pages.indexOfFirst { it === firstPage }
+                    if (pageIdx >= 0) {
+                        val bm = Bookmark(pageIdx, label)
+                        doc.bookmarks.add(bm)
+                        added = bm
+                    }
+                }
+                override fun undo() {
+                    val bm = added ?: return
+                    doc.bookmarks.removeAll { it === bm }
+                }
+            }
+            bmCmd.redo()
+            cmds.add(bmCmd)
+        }
+        history.push(CompositeCommand(cmds))
+        afterPageEdit()
+        goToPage(at)
+        return doc.hasPdf && openIsPdf
     }
 
     /** A PDF joined onto the note's source: the source to keep, where its pages start in it, and their sizes. */
@@ -9162,8 +10552,24 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     var panelFieldFocused = false
 
     fun handleKeyDown(e: android.view.KeyEvent): Boolean {
-        // A canvas is on top: it owns the keyboard, and understands only its own shortcuts.
-        if (canvasOpen) return infinite.handleKeyDown(e)
+        // A canvas is on top: it handles its own editing shortcuts first, then falls through to file/window actions.
+        if (canvasOpen) {
+            if (infinite.handleKeyDown(e)) return true
+            if (infinite.editingField != null) return false
+            val ctrl = e.isCtrlPressed
+            val shift = e.isShiftPressed
+            when {
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_N -> keyActions.newNote()
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_O -> keyActions.open()
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_S && shift -> keyActions.saveAs()
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_S -> keyActions.save()
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_E -> keyActions.exportPdf()
+                ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_COMMA -> keyActions.preferences()
+                e.keyCode == android.view.KeyEvent.KEYCODE_F11 -> keyActions.fullscreen()
+                else -> return false
+            }
+            return true
+        }
         if (panelFieldFocused && (!e.isCtrlPressed || e.keyCode in FIELD_CTRL_KEYS)) return false
         // A live flow caret session owns the keyboard first (Ctrl+B means bold here).
         if (flowText.active && handleFlowKey(e)) return true
@@ -10893,6 +12299,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
         history.clear()
         controller.clearSelection()
         controller.resetGestureState() // drop the outgoing note's fling/elastic so it can't bleed in
+        editingStickyNote = null
         clearPageSelection()
         state.invalidateAllCaches()
         state.relayout()
@@ -10918,6 +12325,163 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     /** The other pane's editor, from either side, while a split is open. */
     var sibling: Editor? = null
         private set
+
+    /** Non-null on the secondary pane when it mirrors the primary pane's exact in-memory Document. */
+    var mirrorOf: Editor? by mutableStateOf(null)
+        private set
+
+    /** True on the secondary pane when it shares the primary pane's in-memory Document and History. */
+    val isMirroredPane: Boolean get() = mirrorOf != null
+
+    /** True when both panes are open side-by-side showing the exact same Document in real-time sync. */
+    val isSameFileSplit: Boolean get() = app.secondary?.mirrorOf === app && app.noteOpen && app.secondary?.noteOpen == true
+
+    /** The other pane participating in same-file live sync, if any. */
+    private val mirrorPeer: Editor? get() = mirrorOf ?: sibling?.takeIf { it.mirrorOf === this }
+
+    /** Re-entrancy guard for live mirror synchronization. */
+    private var syncingMirror = false
+
+    /**
+     * Synchronizes any document mutation (stroke, highlight, erase, text, page add/delete, undo/redo)
+     * to the paired mirror pane in real time so both panes always render identical content while
+     * keeping independent scroll and zoom state.
+     */
+    private fun syncMirrorPeer(inkDirty: Boolean = true) {
+        val peer = mirrorPeer ?: return
+        if (syncingMirror || peer.syncingMirror) return
+        syncingMirror = true
+        try {
+            val doc = state.document
+            if (peer.pageCount != doc.pages.size) {
+                peer.state.relayout()
+                peer.bookmarkVersion++
+            }
+            peer.republishFlowIfStale()
+            if (inkDirty) {
+                peer.state.refreshAllInk()
+            }
+            peer.canUndo = peer.history.canUndo
+            peer.canRedo = peer.history.canRedo
+            peer.pageCount = doc.pages.size
+            peer.dirty = doc.dirty
+            peer.title = doc.title
+            peer.contentVersion++
+            peer.refreshView()
+            peer.view.requestRender()
+            // Single-file conflict-free saving: edits made in the mirror pane trigger autosave on primary.
+            if (mirrorOf != null && peer.autosaveUri != null && doc.dirty) {
+                peer.scheduleAutosave()
+            }
+        } finally {
+            syncingMirror = false
+        }
+    }
+
+    /**
+     * Attaches this secondary pane as a live real-time mirror of [primary]'s in-memory [Document],
+     * unified [History], and shared [PdfSource] / PDFium handle (zero duplicate RAM for the PDF).
+     */
+    internal fun attachAsMirrorOf(primary: Editor) {
+        mirrorOf = primary
+        holding = false
+        autosaveUri = null
+        openPdfTemp = null
+        history.delegate = primary.history
+        controller.commitTextEdit()
+        controller.clearSelection()
+        controller.resetGestureState()
+        editingStickyNote = null
+        clearPageSelection()
+        endReadOnly()
+        canvasOpen = false
+        state.document = primary.state.document
+        val oldPdf = pdfSource
+        if (oldPdf != null && oldPdf !== primary.pdfSource) oldPdf.close()
+        pdfSource = primary.pdfSource
+        hasPdf = primary.hasPdf
+        toc = primary.toc
+        tocFolded = emptySet()
+        tocVersion++
+        installPageBackground()
+        installFlowPainter()
+        installHighlighter()
+        republishFlow(invalidate = false)
+        state.invalidateAllCaches()
+        state.relayout()
+        state.pendingInitialView = InitialView.Restore(primary.state.zoom, primary.state.scrollX, primary.state.scrollY)
+        state.didInitialFit = false
+        if (state.viewportW > 0) state.establishInitialView()
+        zoomLocked = false
+        state.zoomLocked = false
+        noteOpen = true
+        canUndo = history.canUndo
+        canRedo = history.canRedo
+        pageCount = state.document.pages.size
+        dirty = state.document.dirty
+        title = state.document.title
+        contentVersion++
+        refreshView()
+        view.requestRender()
+    }
+
+    /** Opens the currently open paged note/PDF side-by-side with itself in real-time sync. */
+    fun attachSameFileMirror() {
+        val host = app
+        if (!host.noteOpen || host.canvasOpen) return
+        val sec = host.secondaryPane()
+        sec.attachAsMirrorOf(host)
+        host.splitRatio = 0.5f
+        host.secondaryStarted = true
+        host.focusPane(Pane.SECONDARY)
+    }
+
+    /** Closes the same-file mirror pane cleanly without closing the shared [PdfSource] or [Document]. */
+    fun detachSameFileMirror(keepSecondaryViewport: Boolean = false) {
+        val host = app
+        val sec = host.secondary ?: return
+        if (sec.mirrorOf == null) return
+        sec.commitText()
+        sec.flowText.endSession()
+        sec.controller.commitTextEdit()
+        sec.controller.clearSelection()
+        sec.controller.resetGestureState()
+        sec.editingStickyNote = null
+        if (keepSecondaryViewport) {
+            host.state.zoom = sec.state.zoom
+            host.state.scrollX = sec.state.scrollX
+            host.state.scrollY = sec.state.scrollY
+            host.state.clampScroll()
+            host.afterView()
+        }
+        sec.mirrorOf = null
+        sec.history.delegate = null
+        sec.pdfSource = null // owned by primary; never close here
+        sec.hasPdf = false
+        sec.openPdfTemp = null
+        sec.autosaveUri = null
+        sec.state.document = blankDocument()
+        sec.state.invalidateAllCaches()
+        sec.leavePane()
+        host.releaseSecondary()
+        host.focusPane(Pane.PRIMARY)
+    }
+
+    /** Swaps the left and right panes (viewport swap for same-file split, tab swap for different-file split). */
+    fun swapSplitPanes() {
+        val host = app
+        val sec = host.secondary ?: return
+        if (host.isSameFileSplit) {
+            val z1 = host.state.zoom; val x1 = host.state.scrollX; val y1 = host.state.scrollY
+            val z2 = sec.state.zoom; val x2 = sec.state.scrollX; val y2 = sec.state.scrollY
+            host.state.zoom = z2; host.state.scrollX = x2; host.state.scrollY = y2; host.state.clampScroll()
+            sec.state.zoom = z1; sec.state.scrollX = x1; sec.state.scrollY = y1; sec.state.clampScroll()
+            host.afterView()
+            sec.afterView()
+        } else if (host.inSplit) {
+            host.tabs.strip.a?.let { host.tabs.swapSides(it) }
+        }
+    }
 
     /** The divider position, as the first pane's share of the split axis. */
     var splitRatio by mutableStateOf(0.5f)
@@ -11079,6 +12643,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     }
 
     private fun parkNote(): ParkedNote {
+        if (pane == Pane.PRIMARY && isSameFileSplit) detachSameFileMirror()
         AudioPlayback.closeFor(this)
         commitText()
         flowText.endSession()
@@ -11127,6 +12692,7 @@ class Editor(context: Context, val pane: Pane = Pane.PRIMARY) : ToolPopupHost, S
     private fun showBlank() {
         controller.clearSelection()
         controller.resetGestureState()
+        editingStickyNote = null
         state.document = blankDocument()
         rebuildPdfSource()
         adoptOpenPdf(state.document)

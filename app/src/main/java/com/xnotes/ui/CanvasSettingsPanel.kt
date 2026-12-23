@@ -61,13 +61,19 @@ import kotlin.math.roundToInt
 private enum class CanvasPage(val depth: Int) { HOME(0), STYLES(1), WAYPOINTS(1) }
 
 @Composable
-internal fun CanvasSettingsButton(editor: InfiniteEditor, fullscreen: Boolean, onToggleFullscreen: () -> Unit, tabs: OpenTabs? = null) {
+internal fun CanvasSettingsButton(
+    editor: InfiniteEditor,
+    fullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    tabs: OpenTabs? = null,
+    onExportPdf: (() -> Unit)? = null,
+) {
     var open by remember { mutableStateOf(false) }
     SettingsButton(open, { open = it }) {
         var page by remember { mutableStateOf(CanvasPage.HOME) }
         PanelPages(page, { it.depth }) { p ->
             when (p) {
-                CanvasPage.HOME -> CanvasHome(editor, fullscreen, onToggleFullscreen, tabs) { page = it }
+                CanvasPage.HOME -> CanvasHome(editor, fullscreen, onToggleFullscreen, tabs, onExportPdf = onExportPdf?.let { fn -> { open = false; fn() } }) { page = it }
                 CanvasPage.STYLES -> CanvasStylesPage(editor) { page = CanvasPage.HOME }
                 CanvasPage.WAYPOINTS -> WaypointsPage(editor, onJumped = { open = false }) { page = CanvasPage.HOME }
             }
@@ -75,8 +81,43 @@ internal fun CanvasSettingsButton(editor: InfiniteEditor, fullscreen: Boolean, o
     }
 }
 
+/** One-tap Waypoints popup for jumping between saved views (e.g., Mind Map branches) on an infinite canvas. */
 @Composable
-private fun CanvasHome(editor: InfiniteEditor, fullscreen: Boolean, onToggleFullscreen: () -> Unit, tabs: OpenTabs?, go: (CanvasPage) -> Unit) {
+internal fun WaypointsToolbarButton(editor: InfiniteEditor) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        ToolbarIcon(
+            icon = XnotesIcons.bookmark,
+            contentDescription = stringResource(R.string.title_waypoints),
+            active = open,
+        ) { open = !open }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = MaterialTheme.shapes.large,
+            containerColor = panelColors().sheet,
+            inWindow = true,
+        ) {
+            androidx.compose.material3.ProvideTextStyle(
+                androidx.compose.material3.LocalTextStyle.current.copy(lineHeight = androidx.compose.ui.unit.TextUnit(1.3f, androidx.compose.ui.unit.TextUnitType.Em)),
+            ) {
+                Column(Modifier.width(PANEL_WIDTH).padding(horizontal = 12.dp, vertical = 4.dp)) {
+                    WaypointsPage(editor, onJumped = { open = false }) { open = false }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasHome(
+    editor: InfiniteEditor,
+    fullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    tabs: OpenTabs?,
+    onExportPdf: (() -> Unit)? = null,
+    go: (CanvasPage) -> Unit,
+) {
     PanelCard {
         PanelCaption(stringResource(R.string.title_zoom))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -125,6 +166,16 @@ private fun CanvasHome(editor: InfiniteEditor, fullscreen: Boolean, onToggleFull
             onClick = { go(CanvasPage.WAYPOINTS) },
         ) {
             Icon(XnotesIcons.bookmark, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(22.dp))
+        }
+        if (onExportPdf != null) {
+            CardDivider(60.dp)
+            NavRow(
+                stringResource(R.string.export_pdf),
+                "PDF",
+                onClick = onExportPdf,
+            ) {
+                Icon(XnotesIcons.pdfFile, null, tint = LocalPalette.current.accent.toComposeColor(), modifier = Modifier.size(22.dp))
+            }
         }
     }
 }

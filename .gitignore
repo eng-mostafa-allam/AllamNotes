@@ -23,6 +23,7 @@ local.properties
 *.jks
 *.keystore
 keystore.properties
+drive.properties
 
 # --- Misc ---
 .DS_Store

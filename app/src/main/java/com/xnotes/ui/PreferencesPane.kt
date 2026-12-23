@@ -150,7 +150,7 @@ fun PreferencesPane(
     val scrollState = rememberScrollState()
     // Which bar the toolbar section is arranging. The two are separate layouts, so the drag state
     // below always belongs to whichever is on screen.
-    var canvasTab by remember { mutableStateOf(false) }
+    var canvasTab by remember { mutableStateOf(true) }
     val layout = if (canvasTab) editor.canvasToolbarLayout else editor.toolbarLayout
     // Toolbar drag state, hoisted here so the floating "ghost" chip can be drawn at the pane
     // root (above and outside the scroll, so it is never clipped). Bounds are plain maps read
@@ -645,12 +645,11 @@ fun PreferencesPane(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Chip("xnote", selected = !canvasTab) { showTab(false) }
-                Chip("xcanvas", selected = canvasTab) { showTab(true) }
+                Chip("xcanvas", selected = true) { showTab(true) }
                 Spacer(Modifier.weight(1f))
                 TextButton(
                     onClick = {
-                        applyEdited(if (canvasTab) ToolbarLayout.CANVAS_DEFAULT else ToolbarLayout.DEFAULT)
+                        applyEdited(ToolbarLayout.CANVAS_DEFAULT)
                     },
                 ) { Text(stringResource(R.string.reset), fontSize = 13.sp) }
             }
@@ -721,6 +720,12 @@ fun PreferencesPane(
                     sectionDropTarget = null
                 },
             )
+
+            HorizontalDivider(color = palette.border.toComposeColor())
+            AiPreferencesSection(prefs = prefs, onUpdate = ::updateHome, onNotice = { editor.say(it) })
+
+            HorizontalDivider(color = palette.border.toComposeColor())
+            DrivePreferencesSection(editor = editor, onNotice = { editor.say(it) })
 
             HorizontalDivider(color = palette.border.toComposeColor())
             SectionTitle(stringResource(R.string.pref_backup))

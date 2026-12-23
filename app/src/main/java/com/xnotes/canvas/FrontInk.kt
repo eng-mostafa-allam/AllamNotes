@@ -104,6 +104,11 @@ class FrontInk(
         return false
     }
 
+    /** If [item] is still held on the front-buffer pad (e.g. just removed before handover finished), settle & release the pad. */
+    fun dropHeld(item: CanvasItem) {
+        if (holding(item)) finish()
+    }
+
     /** Bumped by anything that outdates a handover in flight, so a stale capture cannot land. */
     private var handoffGen = 0
 

@@ -7,6 +7,7 @@ import com.xnotes.core.geometry.Rect
 import com.xnotes.core.model.CanvasItem
 import com.xnotes.core.model.ImageItem
 import com.xnotes.core.model.ShapeItem
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.TextItem
 import com.xnotes.core.shapes.ShapeKind
 import kotlin.math.abs
@@ -32,6 +33,7 @@ object ResizeMath {
     /** Handle positions in content space for [item] on a page at [pageTopLeft]. */
     fun handles(item: CanvasItem, pageTopLeft: Pt): List<ResizeHandle> = when (item) {
         is ImageItem -> rectCorners(item.rect, pageTopLeft)
+        is StickyNoteItem -> if (item.collapsed) emptyList() else boxHandles(item.rect.translate(pageTopLeft.x, pageTopLeft.y))
         is TextItem -> {
             val b = item.bounds()
             val l = b.left + pageTopLeft.x
@@ -70,6 +72,20 @@ object ResizeMath {
 
     fun hitHandle(handles: List<ResizeHandle>, content: Pt, tolerance: Double): HandleId? =
         handles.firstOrNull { it.content.distanceTo(content) <= tolerance }?.id
+
+    /** Free 8-handle resize for a [StickyNoteItem] clamped to its minimum readable dimensions. */
+    fun resizeSticky(rect: Rect, handle: HandleId, to: Pt): Rect {
+        var left = rect.left
+        var top = rect.top
+        var right = rect.right
+        var bottom = rect.bottom
+        val dir = handleDirection(handle)
+        if (dir.x < 0) left = kotlin.math.min(to.x, right - StickyNoteItem.MIN_WIDTH)
+        if (dir.x > 0) right = max(to.x, left + StickyNoteItem.MIN_WIDTH)
+        if (dir.y < 0) top = kotlin.math.min(to.y, bottom - StickyNoteItem.MIN_HEIGHT)
+        if (dir.y > 0) bottom = max(to.y, top + StickyNoteItem.MIN_HEIGHT)
+        return Rect(left, top, right - left, bottom - top)
+    }
 
     /** The eight generic box handles (four corners + four edge midpoints) for [box], in box's
      *  own coordinate space. Used by the unified resize handles for any multi/mixed selection. */

@@ -12,14 +12,21 @@ import com.xnotes.canvas.ItemClipboard
 import com.xnotes.core.fill.ColorDrop
 import com.xnotes.core.fill.DropAction
 import com.xnotes.core.fill.FillGrid
+import com.xnotes.core.geometry.Affine
 import com.xnotes.core.geometry.Pt
 import com.xnotes.core.geometry.Rect
+import com.xnotes.core.history.AddStickyStroke
 import com.xnotes.core.history.Command
 import com.xnotes.core.history.CompositeCommand
 import com.xnotes.core.history.EditLabel
+import com.xnotes.core.history.EditStickyNote
 import com.xnotes.core.history.History
 import com.xnotes.core.history.LockItems
 import com.xnotes.core.history.RefillShapes
+import com.xnotes.core.history.ReplaceStickyStrokes
+import com.xnotes.core.history.ReplaceTextFlow
+import com.xnotes.core.history.SetStickyCollapsed
+import com.xnotes.core.history.RestyleBox
 import com.xnotes.core.history.RestyleItems
 import com.xnotes.core.infinite.AddCanvasItem
 import com.xnotes.core.infinite.AddCanvasItems
@@ -41,24 +48,37 @@ import com.xnotes.core.infinite.GlowSpec
 import com.xnotes.core.infinite.InkPass
 import com.xnotes.core.infinite.ItemMesher
 import com.xnotes.core.infinite.Waypoint
+import com.xnotes.core.model.BoxStyle
 import com.xnotes.core.model.CanvasItem
+import com.xnotes.core.model.ConnectorItem
 import com.xnotes.core.model.DrawStyle
+import com.xnotes.core.model.GlueFollow
 import com.xnotes.core.model.ImageData
 import com.xnotes.core.model.ImageItem
 import com.xnotes.core.model.PageLayers
 import com.xnotes.core.model.forExport
 import com.xnotes.core.model.deepCopyAll
+import com.xnotes.core.model.withInternalConnectors
 import com.xnotes.core.model.Rgba
 import com.xnotes.core.model.Labelled
 import com.xnotes.core.model.ShapeItem
 import com.xnotes.core.model.ShapeLabel
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.TapeItem
 import com.xnotes.core.model.TextItem
 import com.xnotes.core.model.TextStyle
+import com.xnotes.core.model.autoTextColorForPaper
 import com.xnotes.core.pal.FontFace
 import com.xnotes.core.pal.Renderer
 import com.xnotes.core.pal.TextMeasurer
+import com.xnotes.core.text.MarkdownMathNormalizer
+import com.xnotes.core.text.MarkdownParser
+import com.xnotes.core.text.ParaAlign
+import com.xnotes.core.text.Paragraph
+import com.xnotes.core.text.Run
+import com.xnotes.core.text.TextFlow
+import com.xnotes.platform.DocumentMarkdownUtils
 import com.xnotes.core.tools.InkPalette
 import com.xnotes.core.tools.ShapeConfig
 import com.xnotes.core.tools.Tool
@@ -83,7 +103,7 @@ import com.xnotes.ui.theme.Palette
 /** How near ink a finger tap during playback may land to play from it, in dp. */
 private const val INK_TAP_DP = 8.0
 
-class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongPressMenuHost, TextEditHost, ColorDropHost, AudioHost, CropHost, ZoomPillHost {
+class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LoopLassoHost, LongPressMenuHost, TextEditHost, ColorDropHost, AudioHost, CropHost, ZoomPillHost, ScreenshotMenuHost {
 
     private val appContext = context.applicationContext
 
@@ -112,6 +132,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         viewport = view.viewport,
         requestRender = { view.publish() },
         onViewChanged = { onViewChanged() },
+        onCanvasPress = { canvasPressSeq++ },
         onPinchEngaged = { zoomPillShown++ },
         setInteractive = { active, linger -> view.setInteractive(active, linger) },
         configFor = { configFor(it) },
@@ -138,18 +159,36 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         hasPasteContent = { hasClipboardItems || clipboardHasImage },
         onToolChanged = { adoptTool(it) },
         onDoubleTap = { vp, toolType, selectedBefore -> onDoubleTap(vp, toolType, selectedBefore) },
-        isEditingText = { editingLabel != null },
+        isEditingText = { editingLabel != null || editingTextItem != null },
         onCommitText = { commitText() },
         onAudioTap = { tapAudio(it) },
         onPeelTape = { peelTape(it) },
+        onTapSticky = { at, headerOnly -> tapStickyAt(at, headerOnly) },
+        findStickyControlAt = { at -> findStickyControlAt(at) },
+        onMoveSticky = { sticky, dx, dy -> commitStickyDragMove(sticky, dx, dy) },
+        onExpandSticky = { sticky -> setStickyNoteCollapsed(sticky, false) },
+        onScribbleEraseSticky = { stroke, taken, stickyTaken -> commitScribbleEraseSticky(stroke, taken, stickyTaken) },
         onUserMovedView = { AudioPlayback.userMoved(this) },
+        onLoopLassoPrompt = { prompt -> loopLassoPrompt = prompt },
+        onAcceptLoopLasso = { stroke, members -> convertLoopToLasso(stroke, members) },
     )
 
     private val devicePxPerDp = appContext.resources.displayMetrics.density.toDouble()
     private val imageCodec = com.xnotes.platform.AndroidImageCodec()
+    /** Measurer backing text boxes, cloned text items, and shape labels on the infinite canvas. */
+    private val textMeasurer = com.xnotes.platform.AndroidTextMeasurer().also {
+        com.xnotes.core.model.StickyNoteItem.defaultTextMeasurer = it
+    }
+    /** Bumped whenever the canvas paper contrast flips so cached [TextItem] textures re-rasterize. */
+    private var textThemeVersion = 0
+    private var lastTextAutoColor: Rgba? = null
 
     /** Per-tool style, with the toolbar's active ink colour folded in at draw time. */
     private val toolConfigs = HashMap<Tool, ToolConfig>()
+
+    /** Sticky note currently open in the edit dialog, or null. */
+    var editingStickyNote by mutableStateOf<StickyNoteItem?>(null)
+        private set
 
     /** The armed tool, mirrored into Compose so the toolbar can show which one it is. */
     var tool by mutableStateOf(Tool.PEN)
@@ -157,6 +196,10 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     /** Bumped whenever any stroke tool's [ToolConfig] changes so Compose readers recompose immediately. */
     var toolConfigVersion by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    /** Incremented whenever the user presses on the canvas so tool sub-rows can auto-hide. */
+    var canvasPressSeq by androidx.compose.runtime.mutableIntStateOf(0)
         private set
 
     /** The active ink colour, used by any tool without a colour override of its own. */
@@ -278,6 +321,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     private val modelListener = object : InfiniteDocument.Listener {
         override fun onItemAdded(item: CanvasItem) {
             itemsRevision++
+            if (item is TextItem) item.bindAutoColor { currentTextAutoColor() }
             pushItem(item)
         }
 
@@ -310,6 +354,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     init {
+        textMeasurer.autoTextColor = { currentTextAutoColor() }
+        lastTextAutoColor = currentTextAutoColor()
         view.input = { interaction.onTouch(it) }
         view.genericMotion = { interaction.onGenericMotion(it) }
         view.hover = { interaction.onHover(it) }
@@ -334,6 +380,29 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
      */
     private var committingWetStroke = false
 
+    private fun currentTextAutoColor(): Rgba = autoTextColorForPaper(view.paperColor)
+
+    /**
+     * Keep every [TextItem]'s auto-color provider synchronized with the canvas's effective paper
+     * color, reflowing and re-uploading textured text quads whenever paper contrast changes.
+     */
+    private fun syncTextAutoColors(forceRepush: Boolean = false) {
+        val next = currentTextAutoColor()
+        val changed = lastTextAutoColor != next
+        lastTextAutoColor = next
+        if (!changed && !forceRepush) return
+        if (changed) textThemeVersion++
+        var anyText = false
+        for (item in document.items) {
+            if (item is TextItem) {
+                anyText = true
+                item.bindAutoColor { currentTextAutoColor() }
+                pushItem(item)
+            }
+        }
+        if (anyText) view.publish()
+    }
+
     /** Tessellate [item] and hand the triangles to the renderer, or drop it if it draws nothing. */
     private fun pushItem(item: CanvasItem) {
         // Held back while the front buffer is still the only thing showing this stroke. The
@@ -341,6 +410,15 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         for (h in heldItems) if (h === item) return
         if (item is ImageItem) {
             if (!pushVectorImage(item)) scene.upsertImage(item, item.paintBounds())
+            return
+        }
+        if (item is TextItem) {
+            item.bindAutoColor { currentTextAutoColor() }
+            scene.upsertText(item, item.paintBounds(), textThemeVersion)
+            return
+        }
+        if (item is StickyNoteItem) {
+            scene.upsertSticky(item, item.paintBounds())
             return
         }
         val meshed = ItemMesher.mesh(item)
@@ -426,21 +504,30 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     /** The single tool armed before this one, for the tap-gesture toggles; null until a switch. */
     private var previousTool: Tool? = null
 
-    /** The tools the eraser and the select tool replaced, for their "switch back" options. */
+    /** The tools the eraser, select and screenshot tools replaced, for their "switch back" options. */
     private var toolBeforeEraser: Tool? = null
     private var toolBeforeSelect: Tool? = null
+    private var toolBeforeScreenshot: Tool? = null
 
     fun armTool(next: Tool) {
         commitText()
         // Leaving the selection tools drops the selection, so its chrome cannot linger over ink.
         if (tool != next && (tool == Tool.SELECT || tool == Tool.LASSO)) interaction.clearSelection()
+        if (tool != next && tool == Tool.SCREENSHOT) interaction.clearScreenshot()
         // After the clear, so a long-press grab's borrowed selection tool is never remembered.
         if (tool != next) {
             previousTool = tool
             if (next == Tool.ERASER) toolBeforeEraser = tool
             if (next == Tool.SELECT) toolBeforeSelect = tool
+            if (next == Tool.SCREENSHOT) toolBeforeScreenshot = tool
         }
         adoptTool(next)
+    }
+
+    /** After a screenshot capture is copied/shared/asked, return to the previous pen tool. */
+    fun switchBackAfterScreenshot() {
+        if (tool != Tool.SCREENSHOT) return
+        toolBeforeScreenshot?.takeIf { it.isStroke }?.let { armTool(it) }
     }
 
     /**
@@ -497,12 +584,52 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
      * here. The behaviour they present is the same, which is what the shared [SelectionMenu] holds
      * them to.
      */
-    /** Only text needs a measurer to clone, and the canvas has none; this satisfies the signature. */
-    private val textMeasurer = com.xnotes.platform.AndroidTextMeasurer()
-
     /** Where the floating menu sits, or null while a gesture is running or nothing is selected. */
     override var selectionMenuRect: Rect? by mutableStateOf(null)
         private set
+
+    override var screenshotMenu: Rect? by mutableStateOf(null)
+        private set
+
+    private fun refreshScreenshotMenu() {
+        val rect = interaction.screenshotRect
+        if (rect == null ||
+            interaction.mode == CanvasPointerMode.SHOT ||
+            interaction.mode == CanvasPointerMode.SHOT_RESIZE ||
+            interaction.mode == CanvasPointerMode.SHOT_MOVE
+        ) {
+            screenshotMenu = null
+            return
+        }
+        val tl = viewport.contentToViewport(rect.topLeft)
+        val br = viewport.contentToViewport(Pt(rect.right, rect.bottom))
+        screenshotMenu = Rect.fromPoints(tl, br)
+    }
+
+    override var loopLassoPrompt: com.xnotes.canvas.LoopLassoPrompt? by mutableStateOf(null)
+        private set
+
+    override fun acceptLoopLasso() = interaction.acceptLoopLasso()
+    override fun dismissLoopLasso() = interaction.dismissLoopLasso()
+
+    private fun convertLoopToLasso(stroke: Stroke, members: List<CanvasItem>) {
+        if (document.items.any { it === stroke }) {
+            val popped = history.takeLastWhile { it.added().singleOrNull() === stroke }
+            val fallbackErase = if (popped.isEmpty()) EraseCanvasItems.capture(document, listOf(stroke)) else null
+            document.removeAll(listOf(stroke))
+            if (fallbackErase != null) history.push(fallbackErase)
+            markDirty()
+        }
+        if (members.isNotEmpty()) {
+            selection.select(members)
+        } else {
+            selection.clear()
+        }
+        publishOverlay()
+        refresh()
+        view.publish()
+        runCatching { view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
+    }
 
     /** Re-anchor the floating menu over the settled selection, or take it away. */
     private fun refreshSelectionMenu() {
@@ -523,12 +650,28 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         selectionMenuRect = null
     }
 
-    /** Delete whatever is selected, as one undoable edit. */
+    /** Delete whatever is selected, plus any glued connectors attached to deleted items, as one undoable edit. */
     override fun deleteSelection() {
         val items = selection.items
         if (items.isEmpty()) return
-        val command = EraseCanvasItems.capture(document, items)
-        document.removeAll(items)
+        val selectedIds = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CanvasItem, Boolean>())
+        for (item in items) selectedIds.add(item)
+        val toRemove = ArrayList<CanvasItem>(items.size)
+        for (item in document.items) {
+            val isSelected = item in selectedIds
+            val isGluedConnector = !isSelected && item is ConnectorItem && run {
+                val sTarget = item.start.target
+                val eTarget = item.end.target
+                (sTarget != null && sTarget in selectedIds) || (eTarget != null && eTarget in selectedIds)
+            }
+            if (isSelected || isGluedConnector) {
+                toRemove.add(item)
+            }
+        }
+        if (toRemove.isEmpty()) return
+        val command = EraseCanvasItems.capture(document, toRemove)
+        document.removeAll(toRemove)
+        if (editingStickyNote != null && toRemove.any { it === editingStickyNote }) editingStickyNote = null
         history.push(command)
         interaction.clearSelection()
         markDirty()
@@ -544,7 +687,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     /** Put copies of the selection on the item clipboard both panes share; a [cut]'s are spent by the paste that lands them. */
     private fun copyToClipboard(cut: Boolean) {
-        ItemClipboard.clip = ItemClipboard.Clip(selection.items.deepCopyAll(textMeasurer), document.dpi, document, cut)
+        val itemsWithConns = selection.items.withInternalConnectors(document.items)
+        ItemClipboard.clip = ItemClipboard.Clip(itemsWithConns.deepCopyAll(textMeasurer), document.dpi, document, cut)
     }
 
     override fun cutSelection() {
@@ -556,13 +700,14 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     /** Clone the selection a nudge down and right, and leave the copies selected. */
     override fun duplicateSelection() {
         if (selection.isEmpty) return
-        val clones = selection.items.deepCopyAll(textMeasurer)
+        val clones = selection.items.withInternalConnectors(document.items).deepCopyAll(textMeasurer)
         com.xnotes.core.model.Groups.refresh(clones, document.items)
         for (clone in clones) clone.translate(DUPLICATE_NUDGE, DUPLICATE_NUDGE)
         com.xnotes.core.audio.RecordingIds.adopt(clones, document.items, moves = false)
         document.addAll(clones)
         history.push(AddCanvasItems(document, clones))
-        selection.select(clones)
+        val selectable = clones.filter { !it.locked }
+        selection.select(selectable.ifEmpty { clones })
         markDirty()
         refresh()
         publishOverlay()
@@ -615,7 +760,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         document.addAll(clones)
         history.push(AddCanvasItems(document, clones))
         if (clip.cut && ItemClipboard.clip === clip) ItemClipboard.clip = null
-        selection.select(clones)
+        val selectable = clones.filter { !it.locked }
+        selection.select(selectable.ifEmpty { clones })
         armTool(Tool.SELECT)
         markDirty()
         refresh()
@@ -644,6 +790,255 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         kotlin.concurrent.thread(name = "xnotes-clip-read", isDaemon = true) {
             val bytes = com.xnotes.platform.SystemClipboard.imageBytes(appContext) ?: return@thread
             mainHandler.post { insertImage(bytes, content) }
+        }
+    }
+
+    /** Insert a new stylized [StickyNoteItem] centered in the current viewport. */
+    fun insertStickyNote(
+        color: Rgba = StickyNoteItem.DEFAULT_COLOR,
+        kind: com.xnotes.core.model.StickyKind = com.xnotes.core.model.StickyKind.FOLDABLE,
+        style: com.xnotes.core.model.StickyStyle = com.xnotes.core.model.StickyStyle.CLASSIC,
+    ) {
+        val c = viewport.centerContent
+        val scale = (1.0 / viewport.zoom).coerceIn(0.65, 2.5)
+        val w = StickyNoteItem.DEFAULT_WIDTH * scale
+        val h = StickyNoteItem.DEFAULT_HEIGHT * scale
+        val sticky = StickyNoteItem(
+            rect = Rect(c.x - w / 2.0, c.y - h / 2.0, w, h),
+            color = color,
+            stickyKind = kind,
+            stickyStyle = style,
+            measurer = textMeasurer,
+        )
+        commitItem(sticky)
+        editingStickyNote = sticky
+    }
+
+    fun dismissStickyNoteEditor() {
+        editingStickyNote = null
+    }
+
+    fun applyStickyNoteEdit(
+        sticky: StickyNoteItem,
+        newText: String,
+        newColor: Rgba,
+        newKind: com.xnotes.core.model.StickyKind = sticky.stickyKind,
+        newStyle: com.xnotes.core.model.StickyStyle = sticky.stickyStyle,
+    ) {
+        if (sticky.text != newText || sticky.color != newColor || sticky.stickyKind != newKind || sticky.stickyStyle != newStyle) {
+            val expandedRect = EditStickyNote.autoExpandedRect(
+                sticky = sticky,
+                newText = newText,
+                newStyle = newStyle,
+                maxAllowedHeight = 760.0,
+                pageBounds = null,
+                measurer = textMeasurer,
+            )
+            val cmd = OnCanvas(
+                document,
+                EditStickyNote(
+                    sticky = sticky,
+                    oldText = sticky.text,
+                    newText = newText,
+                    oldColor = sticky.color,
+                    newColor = newColor,
+                    oldKind = sticky.stickyKind,
+                    newKind = newKind,
+                    oldStyle = sticky.stickyStyle,
+                    newStyle = newStyle,
+                    oldCollapsed = sticky.collapsed,
+                    oldRect = sticky.rect,
+                    newRect = expandedRect,
+                ),
+                listOf(sticky),
+            )
+            cmd.redo()
+            history.push(cmd)
+            markDirty()
+            refresh()
+        }
+        editingStickyNote = null
+    }
+
+    fun setStickyNoteCollapsed(sticky: StickyNoteItem, collapsed: Boolean) {
+        if (sticky.stickyKind == com.xnotes.core.model.StickyKind.FIXED) return
+        if (sticky.collapsed == collapsed) return
+        val fromBounds = sticky.paintBounds()
+        val cmd = OnCanvas(
+            document,
+            SetStickyCollapsed(sticky, oldCollapsed = sticky.collapsed, newCollapsed = collapsed),
+            listOf(sticky),
+        )
+        cmd.redo()
+        history.push(cmd)
+        if (collapsed && selection.items.any { it === sticky }) {
+            interaction.clearSelection()
+        }
+        startStickyFoldAnimation(sticky, fromBounds, sticky.paintBounds())
+        markDirty()
+        refresh()
+    }
+
+    fun toggleStickyNoteCollapsed(sticky: StickyNoteItem) =
+        setStickyNoteCollapsed(sticky, !sticky.collapsed)
+
+    fun clearStickyNoteStrokes(sticky: StickyNoteItem) {
+        if (sticky.strokes.isEmpty()) return
+        val before = sticky.strokes.toList()
+        val cmd = OnCanvas(document, ReplaceStickyStrokes(sticky, before, emptyList()), listOf(sticky))
+        cmd.redo()
+        history.push(cmd)
+        markDirty()
+        refresh()
+    }
+
+    private var stickyAnimItem: StickyNoteItem? = null
+    private var stickyAnimFrom: Rect? = null
+    private var stickyAnimTo: Rect? = null
+    private var stickyAnimStartMs: Long = 0L
+    private val stickyAnimFrame = android.view.Choreographer.FrameCallback { t -> stepStickyFoldAnimation(t) }
+
+    private fun startStickyFoldAnimation(sticky: StickyNoteItem, fromBounds: Rect, toBounds: Rect) {
+        stickyAnimItem = sticky
+        stickyAnimFrom = fromBounds
+        stickyAnimTo = toBounds
+        stickyAnimStartMs = System.nanoTime() / 1_000_000L
+        scene.setStickyTransition(sticky, fromBounds)
+        view.publish()
+        runCatching { choreographer.postFrameCallback(stickyAnimFrame) }
+    }
+
+    private fun stepStickyFoldAnimation(frameTimeNanos: Long) {
+        val item = stickyAnimItem ?: return
+        val from = stickyAnimFrom ?: return
+        val to = stickyAnimTo ?: return
+        val now = frameTimeNanos / 1_000_000L
+        val raw = ((now - stickyAnimStartMs).toDouble() / STICKY_FOLD_ANIM_MS).coerceIn(0.0, 1.0)
+        if (raw >= 1.0) {
+            cancelStickyFoldAnimation()
+            return
+        }
+        val inv = 1.0 - raw
+        val ease = 1.0 - inv * inv * inv
+        val cur = Rect(
+            from.left + (to.left - from.left) * ease,
+            from.top + (to.top - from.top) * ease,
+            from.w + (to.w - from.w) * ease,
+            from.h + (to.h - from.h) * ease,
+        )
+        scene.setStickyTransition(item, cur)
+        view.publish()
+        runCatching { choreographer.postFrameCallback(stickyAnimFrame) }
+    }
+
+    private fun cancelStickyFoldAnimation() {
+        runCatching { choreographer.removeFrameCallback(stickyAnimFrame) }
+        stickyAnimItem = null
+        stickyAnimFrom = null
+        stickyAnimTo = null
+        scene.setStickyTransition(null, null)
+        view.publish()
+    }
+
+    private fun findStickyControlAt(at: Pt): Pair<StickyNoteItem, Boolean>? {
+        val reach = (12.0 * devicePxPerDp / viewport.zoom).coerceAtLeast(10.0)
+        for (i in document.items.indices.reversed()) {
+            val item = document.items[i] as? StickyNoteItem ?: continue
+            if (item.collapsed) {
+                if (item.hitPin(at, reach)) return item to true
+            } else {
+                if (item.hitCollapseButton(at, reach) || item.hitEditButton(at, reach)) return null
+                if (!item.locked && item.hitDragGrip(at, reach)) return item to false
+                if (item.rect.contains(at)) return null
+            }
+        }
+        return null
+    }
+
+    private fun commitStickyDragMove(sticky: StickyNoteItem, dx: Double, dy: Double) {
+        if (kotlin.math.abs(dx) <= 1e-6 && kotlin.math.abs(dy) <= 1e-6) return
+        val cmd = OnCanvas(document, com.xnotes.core.history.MoveItems(listOf(sticky), dx, dy), listOf(sticky))
+        cmd.redo()
+        history.push(cmd)
+        if (selection.items.any { it === sticky }) {
+            selection.refreshBox()
+            publishOverlay()
+        }
+        markDirty()
+        refresh()
+    }
+
+    private fun tapStickyAt(at: Pt, headerOnly: Boolean): Boolean {
+        val reach = (12.0 * devicePxPerDp / viewport.zoom).coerceAtLeast(10.0)
+        val hit = document.items.lastOrNull {
+            it is StickyNoteItem && (
+                (!headerOnly && it.hitPin(at, reach)) ||
+                    it.hitCollapseButton(at, reach) ||
+                    (!it.locked && it.hitEditButton(at, reach))
+                )
+        } as? StickyNoteItem ?: return false
+        return when {
+            !headerOnly && hit.hitPin(at, reach) -> {
+                setStickyNoteCollapsed(hit, false)
+                true
+            }
+            hit.hitCollapseButton(at, reach) -> {
+                setStickyNoteCollapsed(hit, true)
+                true
+            }
+            !hit.locked && hit.hitEditButton(at, reach) -> {
+                editingStickyNote = hit
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun attachStrokeToSticky(stroke: Stroke): Boolean {
+        if (stroke.isEmpty || !stroke.tool.isStroke) return false
+        val startPt = Pt(stroke.xAt(0), stroke.yAt(0))
+        val host = document.items.lastOrNull {
+            it is StickyNoteItem && !it.locked && !it.collapsed && it.bodyRect().contains(startPt)
+        } as? StickyNoteItem ?: return false
+        val cmd = OnCanvas(document, AddStickyStroke(host, stroke), listOf(host))
+        cmd.redo()
+        history.push(cmd)
+        markDirty()
+        refresh()
+        return true
+    }
+
+    /** Paste an image from the system clipboard centered in the current viewport. */
+    fun pasteImage() = pasteClipboardImageAt(viewport.centerContent)
+
+    private fun insertStickerBytes(bytes: ByteArray) {
+        val visible = viewport.visibleContentRect()
+        val maxSide = (minOf(visible.w, visible.h) * 0.45).coerceAtLeast(36.0)
+        val targetEdge = (110.0 * devicePxPerDp / viewport.zoom.coerceAtLeast(0.05)).coerceIn(36.0, maxSide)
+        insertImage(bytes, atContent = viewport.centerContent, selectAfter = true, targetLongestEdge = targetEdge)
+    }
+
+    /** Insert one of the built-in study stickers as a selected, resizable [ImageItem] at the viewport center. */
+    fun insertBuiltInSticker(kind: com.xnotes.platform.BuiltInStickers.Kind) {
+        val targetDoc = document
+        kotlin.concurrent.thread(name = "xnotes-canvas-sticker", isDaemon = true) {
+            val bytes = runCatching { com.xnotes.platform.BuiltInStickers.renderPngBytes(kind) }.getOrNull() ?: return@thread
+            mainHandler.post {
+                if (document !== targetDoc) return@post
+                insertStickerBytes(bytes)
+            }
+        }
+    }
+
+    /** Insert a user sticker file from the shared sticker library onto the infinite canvas. */
+    fun insertStickerFile(file: java.io.File) {
+        val targetDoc = document
+        kotlin.concurrent.thread(name = "xnotes-canvas-sticker-file", isDaemon = true) {
+            val bytes = runCatching { file.takeIf { it.isFile }?.readBytes() }.getOrNull() ?: return@thread
+            mainHandler.post {
+                if (document !== targetDoc) return@post
+                insertStickerBytes(bytes)
+            }
         }
     }
 
@@ -700,27 +1095,237 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     override fun copySelectionAsImage() {
         val bmp = renderSelectionBitmap()
-        val ok = bmp != null && com.xnotes.platform.SystemClipboard.putImage(appContext, bmp, "xnotes selection")
+        val ok = try {
+            bmp != null && com.xnotes.platform.SystemClipboard.putImage(appContext, bmp, "xnotes selection")
+        } finally {
+            runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+        }
         onMessage?.invoke(appContext.getString(if (ok) R.string.image_copied else R.string.err_copy_image), null)
     }
 
     override fun selectionImageForShare(): java.io.File? {
-        val file = renderSelectionBitmap()?.let { com.xnotes.platform.ShareFiles.png(appContext, it, document.title) }
+        val bmp = renderSelectionBitmap()
+        val file = try {
+            bmp?.let { com.xnotes.platform.ShareFiles.png(appContext, it, document.title) }
+        } finally {
+            runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+        }
         if (file == null) onMessage?.invoke(appContext.getString(R.string.err_share_image), null)
         return file
+    }
+
+    override fun copyScreenshotAsImage() {
+        val rect = interaction.screenshotRect ?: return
+        val bmp = renderRegionBitmap(rect)
+        val ok = try {
+            bmp != null && com.xnotes.platform.SystemClipboard.putImage(appContext, bmp, "xnotes capture")
+        } finally {
+            runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+        }
+        interaction.clearScreenshot()
+        switchBackAfterScreenshot()
+        onMessage?.invoke(appContext.getString(if (ok) R.string.image_copied else R.string.err_copy_image), null)
+    }
+
+    override fun duplicateScreenshot() {
+        val rect = interaction.screenshotRect ?: return
+        val dir = imageDir
+        val bmp = renderRegionBitmap(rect)
+        var bmpW = 0
+        var bmpH = 0
+        val file = try {
+            if (bmp != null && dir != null) {
+                bmpW = bmp.width
+                bmpH = bmp.height
+                runCatching {
+                    java.io.File.createTempFile("img", ".png", dir).also { f ->
+                        java.io.FileOutputStream(f).use { bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                    }
+                }.getOrNull()
+            } else {
+                null
+            }
+        } finally {
+            runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+        }
+        interaction.clearScreenshot()
+        switchBackAfterScreenshot()
+        if (file == null || bmpW <= 0 || bmpH <= 0) {
+            file?.delete()
+            onMessage?.invoke(appContext.getString(R.string.err_copy_image), null)
+            return
+        }
+        val placed = Rect(rect.right + DUPLICATE_NUDGE, rect.top, rect.w, rect.h)
+        val item = ImageItem(ImageData(file, bmpW, bmpH), placed)
+        commitItem(item)
+        selection.select(listOf(item))
+        refresh()
+        publishOverlay()
+    }
+
+    override fun screenshotImageForShare(): java.io.File? {
+        val rect = interaction.screenshotRect ?: return null
+        val bmp = renderRegionBitmap(rect)
+        val file = try {
+            bmp?.let { com.xnotes.platform.ShareFiles.png(appContext, it, document.title) }
+        } finally {
+            runCatching { if (bmp != null && !bmp.isRecycled) bmp.recycle() }
+        }
+        interaction.clearScreenshot()
+        switchBackAfterScreenshot()
+        if (file == null) onMessage?.invoke(appContext.getString(R.string.err_share_image), null)
+        return file
+    }
+
+    /**
+     * Captures the active screenshot rectangle on an infinite canvas for Quick Ask AI, capped at
+     * `1280px` and immediately recycling the [android.graphics.Bitmap] for 2 GB RAM safety.
+     */
+    fun captureScreenshotForAskAi(): QuickAskCapture? {
+        val rect = interaction.screenshotRect ?: return null
+        val bmp = renderRegionBitmap(rect, maxDim = 1280.0)
+        interaction.clearScreenshot()
+        switchBackAfterScreenshot()
+        if (bmp == null) {
+            onMessage?.invoke(appContext.getString(R.string.ask_ai_err_capture), null)
+            return null
+        }
+        val encoded = encodeVisionJpegAndRecycle(bmp)
+        if (encoded == null) {
+            onMessage?.invoke(appContext.getString(R.string.ask_ai_err_capture), null)
+            return null
+        }
+        return QuickAskCapture(
+            base64Jpeg = encoded.first,
+            widthPx = encoded.second,
+            heightPx = encoded.third,
+            pageIndex = null,
+            anchorPageRect = rect,
+            canInsertNote = true,
+        )
+    }
+
+    /**
+     * Captures the active selection on an infinite canvas for Quick Ask AI (Item 29), immediately
+     * encoding to JPEG Base64 and recycling the Bitmap. Sticky Notes are native `.xcanvas` items.
+     */
+    fun captureSelectionForAskAi(): QuickAskCapture? {
+        val anchorRect = selection.items.forExport().map { it.paintBounds() }.reduceOrNull { a, b -> a.union(b) }
+        val bmp = renderSelectionBitmap(maxDim = 1280.0)
+        dismissSelectionMenu()
+        if (bmp == null) {
+            onMessage?.invoke(appContext.getString(R.string.ask_ai_err_capture), null)
+            return null
+        }
+        val encoded = encodeVisionJpegAndRecycle(bmp)
+        if (encoded == null) {
+            onMessage?.invoke(appContext.getString(R.string.ask_ai_err_capture), null)
+            return null
+        }
+        return QuickAskCapture(
+            base64Jpeg = encoded.first,
+            widthPx = encoded.second,
+            heightPx = encoded.third,
+            pageIndex = null,
+            anchorPageRect = anchorRect,
+            canInsertNote = true,
+        )
+    }
+
+    private fun encodeVisionJpegAndRecycle(bmp: android.graphics.Bitmap): Triple<String, Int, Int>? = try {
+        val w = bmp.width
+        val h = bmp.height
+        val bos = java.io.ByteArrayOutputStream(32 * 1024)
+        if (bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, bos)) {
+            Triple(
+                android.util.Base64.encodeToString(bos.toByteArray(), android.util.Base64.NO_WRAP),
+                w,
+                h,
+            )
+        } else {
+            null
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        runCatching { if (!bmp.isRecycled) bmp.recycle() }
+    }
+
+    /** Inserts and selects formatted Quick Ask answer note(s) as undoable native Sticky Notes. */
+    fun insertQuickAskStickyNote(
+        markdown: String,
+        anchorRect: Rect? = null,
+        kind: com.xnotes.core.model.StickyKind = com.xnotes.core.model.StickyKind.FOLDABLE,
+        style: com.xnotes.core.model.StickyStyle = com.xnotes.core.model.StickyStyle.CLASSIC,
+        color: Rgba = StickyNoteItem.aiTintFor(style),
+    ): Boolean {
+        if (markdown.isBlank()) return false
+        val visible = viewport.visibleContentRect()
+        val width = (visible.w * 0.55).coerceIn(280.0, 480.0)
+        val notes = com.xnotes.platform.MindMapCanvasBuilder.buildQuickAskStickyNotes(
+            markdown = markdown,
+            center = viewport.centerContent,
+            width = width,
+            maxHeight = com.xnotes.platform.MindMapCanvasBuilder.MAX_QUICK_ASK_STICKY_HEIGHT,
+            measurer = textMeasurer,
+            kind = kind,
+            style = style,
+            color = color,
+        )
+        if (notes.isEmpty()) return false
+        if (anchorRect != null && anchorRect.w > 0.0 && anchorRect.h > 0.0) {
+            val dx = (anchorRect.right + 28.0) - notes[0].rect.left
+            val dy = anchorRect.top - notes[0].rect.top
+            for (n in notes) n.translate(dx, dy)
+        }
+        if (notes.size == 1) {
+            commitItem(notes[0])
+        } else {
+            for (n in notes) document.add(n)
+            history.push(AddCanvasItems(document, notes))
+            markDirty()
+        }
+        selection.select(notes)
+        refresh()
+        publishOverlay()
+        return true
+    }
+
+    /**
+     * Renders an arbitrary content-space [bounds] rectangle of the infinite canvas (paper, ruling,
+     * and all intersecting exportable items) at up to 2x content density capped at [maxDim].
+     */
+    private fun renderRegionBitmap(bounds: Rect, maxDim: Double = 4096.0): android.graphics.Bitmap? {
+        if (bounds.w <= 0.0 || bounds.h <= 0.0) return null
+        val res = minOf(2.0, maxDim / bounds.w, maxDim / bounds.h).coerceAtLeast(0.05)
+        val surface = com.xnotes.platform.AndroidRasterSurface.create(
+            kotlin.math.ceil(bounds.w * res).toInt().coerceIn(1, maxDim.toInt()),
+            kotlin.math.ceil(bounds.h * res).toInt().coerceIn(1, maxDim.toInt()),
+        )
+        surface.fill(view.paperColor)
+        val r = surface.renderer()
+        r.scale(res, res)
+        r.translate(-bounds.left, -bounds.top)
+        val bg = document.background
+        if (bg.pattern != com.xnotes.core.model.PagePattern.NONE) {
+            val spacing = bg.clampedSpacing
+            val period = spacing * com.xnotes.core.infinite.BackgroundPattern.levelMultiplier(spacing, res)
+            com.xnotes.core.model.paintPagePattern(r, bg.pattern, bg.patternColor, period, bounds, bounds)
+        }
+        for (item in document.itemsIn(bounds).forExport()) item.paint(r)
+        return surface.bitmap
     }
 
     /**
      * The selected items alone over the canvas's paper and ruling, cut to their bounds, at twice
      * content size with the longest side capped, like the paged Screenshot tool's capture.
      */
-    private fun renderSelectionBitmap(): android.graphics.Bitmap? {
+    private fun renderSelectionBitmap(maxDim: Double = 4096.0): android.graphics.Bitmap? {
         if (selection.isEmpty) return null
         val picked = HashSet(selection.items)
         val items = document.items.filter { it in picked }.forExport()
         val bounds = items.map { it.paintBounds() }.reduceOrNull { a, b -> a.union(b) } ?: return null
         if (bounds.w <= 0.0 || bounds.h <= 0.0) return null
-        val maxDim = 4096.0
         val res = minOf(2.0, maxDim / bounds.w, maxDim / bounds.h).coerceAtLeast(0.05)
         val surface = com.xnotes.platform.AndroidRasterSurface.create(
             kotlin.math.ceil(bounds.w * res).toInt().coerceIn(1, maxDim.toInt()),
@@ -854,18 +1459,54 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         publishOverlay()
     }
 
+    /** Baseline frame style while a box-style slider preview is live, so dragging undoes in one step. */
+    private var boxStyleBaseline: BoxStyle? = null
+
+    override fun selectedTextBox(): TextItem? =
+        if (hasSelection) selection.items.singleOrNull() as? TextItem else null
+
+    override fun editSelectedTextBox() {
+        val item = selectedTextBox() ?: return
+        if (!item.locked) startTextBoxEdit(item)
+    }
+
+    override fun setSelectedBoxStyle(style: BoxStyle, preview: Boolean) {
+        val item = selectedTextBox() ?: return
+        val was = boxStyleBaseline ?: item.box
+        item.box = style
+        boxStyleBaseline = if (preview) was else null
+        document.itemChanged(item)
+        if (!preview && style != was) {
+            history.push(OnCanvas(document, RestyleBox(item, was, style), listOf(item)))
+            markDirty()
+            refresh()
+        }
+        publishOverlay()
+    }
+
     override fun labelSelection() {
         val shape = selection.items.singleOrNull() as? Labelled ?: return
         if (shape.takesLabel && !shape.locked) startLabelEdit(shape)
     }
 
-    // --- shape labels, typed in the overlay a note's text boxes use ---
+    // --- shape labels & text boxes, typed in the overlay a note's text boxes use ---
 
     /** The shape or connector whose label is open in the overlay, and that label as it was before. */
     private var editingLabel: Labelled? = null
     private var labelBefore: ShapeLabel? = null
 
-    /** Where the overlay sits while a label is open, or null. */
+    /** The [TextItem] open in the overlay, its pre-edit rich flow snapshot, draft text, and glued followers. */
+    private var editingTextItem: TextItem? = null
+    private var textBeforeFlow: TextFlow? = null
+    private var textInitialDraft: String = ""
+    private var editingTextDraft: String = ""
+    private var textEditFollow: GlueFollow = GlueFollow.NONE
+
+    /** Monotonic id per edit session so [TextEditorOverlay] re-initializes cleanly when switching items. */
+    var editingSessionSeq by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    /** Where the overlay sits while a label or text box is open, or null. */
     var editingField by mutableStateOf<com.xnotes.canvas.EditingField?>(null)
         private set
 
@@ -876,10 +1517,40 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     private var textFace: FontFace = TextItem.DEFAULT_FACE
     private var textPointSize: Double = TextItem.DEFAULT_POINT_SIZE
 
-    /** A double tap on an unselected shape that takes a label types it, with the tools a note allows. */
+    /** A double tap on a text box or unselected labelled shape opens it for typing. */
     private fun onDoubleTap(vp: com.xnotes.core.geometry.Pt, toolType: Int, selectedBefore: Set<CanvasItem>) {
-        if (editingLabel != null) return
+        if (editingLabel != null || editingTextItem != null) return
+        val at = viewport.viewportToContent(vp)
+        val sticky = document.items.lastOrNull {
+            it is StickyNoteItem && !it.locked && !it.collapsed && it.contains(at)
+        } as? StickyNoteItem
+        if (sticky != null) {
+            editingStickyNote = sticky
+            return
+        }
+        interaction.textTargetAt(vp, toolType)?.let { startTextBoxEdit(it); return }
         interaction.labelTargetAt(vp, toolType, selectedBefore)?.let { startLabelEdit(it) }
+    }
+
+    /**
+     * Open the overlay on [item], preserving its rich Markdown/LaTeX markup in the draft field
+     * while hiding the baked text texture from GL so the editor is true WYSIWYG.
+     */
+    private fun startTextBoxEdit(item: TextItem) {
+        commitText()
+        interaction.clearSelection()
+        editingTextItem = item
+        textBeforeFlow = item.flow.deepCopy()
+        textEditFollow = selection.followOf(listOf(item), rigid = false, pin = false)
+        val md = DocumentMarkdownUtils.flowToMarkdown(item.flow).ifEmpty { item.text }
+        textInitialDraft = md
+        editingTextDraft = md
+        textFace = item.face
+        textPointSize = item.pointSize
+        editingSessionSeq++
+        scene.hiddenTextItem = item
+        refreshField()
+        view.publish()
     }
 
     /**
@@ -894,6 +1565,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         val l = shape.label ?: ShapeLabel("", ShapeLabel.styleFor(shape, textPointSize, textFace), textMeasurer).also { shape.label = it }
         textFace = l.style.face
         textPointSize = l.style.pointSize
+        editingSessionSeq++
         shape.labelHidden = true
         document.itemChanged(shape)
         refreshField()
@@ -901,6 +1573,10 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     override fun updateEditingText(text: String) {
+        if (editingTextItem != null) {
+            editingTextDraft = text
+            return
+        }
         val shape = editingLabel ?: return
         shape.label = shape.label?.withText(text)
         document.itemChanged(shape)
@@ -908,7 +1584,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     override fun panWhileEditing(dxFinger: Float, dyFinger: Float) {
-        if (editingLabel == null) return
+        if (editingLabel == null && editingTextItem == null) return
         viewport.panByViewport(dxFinger.toDouble(), dyFinger.toDouble())
         onViewChanged()
         view.publish()
@@ -916,12 +1592,24 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     override fun setTextFace(face: FontFace) {
         textFace = face
+        val box = editingTextItem
+        if (box != null) {
+            box.face = face
+            refreshField()
+            return
+        }
         restyleLabel { it.copy(face = face) }
     }
 
     override fun setTextPointSize(size: Double) {
         val s = size.coerceIn(InteractionController.TEXT_MIN_PT, InteractionController.TEXT_MAX_PT)
         textPointSize = s
+        val box = editingTextItem
+        if (box != null) {
+            box.pointSize = s
+            refreshField()
+            return
+        }
         restyleLabel { it.copy(pointSize = s) }
     }
 
@@ -934,8 +1622,13 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         refreshField()
     }
 
-    /** End the label edit with its current (or [text]) words: blank clears the label; any change is one undo step. */
+    /** End the active text-box or label edit: blank deletes/clears; any change is one undo step. */
     override fun commitText(text: String?) {
+        val box = editingTextItem
+        if (box != null) {
+            commitTextBoxEdit(box, text ?: editingTextDraft)
+            return
+        }
         val shape = editingLabel ?: return
         text?.let { t -> shape.label = shape.label?.withText(t) }
         val before = labelBefore
@@ -956,8 +1649,104 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         view.publish()
     }
 
-    /** Put the overlay back over the open label after its text, its style or the view moved. */
+    private fun commitTextBoxEdit(item: TextItem, finalText: String) {
+        val beforeFlow = textBeforeFlow ?: item.flow.deepCopy()
+        val initialDraft = textInitialDraft
+        val follow = textEditFollow
+        editingTextItem = null
+        textBeforeFlow = null
+        textInitialDraft = ""
+        editingTextDraft = ""
+        textEditFollow = GlueFollow.NONE
+        scene.hiddenTextItem = null
+        editingField = null
+        textBar = null
+
+        val trimmedBlank = finalText.isBlank()
+        if (trimmedBlank) {
+            // Blank clears the text box and any glued connectors attached to it as one undo step.
+            val toRemove = ArrayList<CanvasItem>(1 + follow.items.size)
+            for (it in document.items) {
+                val isBox = it === item
+                val isGlued = it is ConnectorItem && (it.start.target === item || it.end.target === item)
+                if (isBox || isGlued) toRemove.add(it)
+            }
+            if (toRemove.isNotEmpty()) {
+                val cmd = EraseCanvasItems.capture(document, toRemove)
+                document.removeAll(toRemove)
+                history.push(cmd)
+                markDirty()
+                refresh()
+            }
+            view.publish()
+            return
+        }
+
+        val textChanged = finalText != initialDraft
+        if (textChanged) {
+            val origAlign = beforeFlow.paragraphs.firstOrNull()?.align ?: ParaAlign.LEFT
+            val normalized = MarkdownMathNormalizer.normalizeAiMarkdownMath(finalText)
+            val parsed = runCatching { MarkdownParser.parse(normalized) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: finalText.split('\n').map { Paragraph(mutableListOf(Run(it))) }
+            if (origAlign != ParaAlign.LEFT) {
+                for (p in parsed) {
+                    if (p.align == ParaAlign.LEFT && p.codeLang == null && p.table == null) {
+                        p.align = origAlign
+                    }
+                }
+            }
+            item.flow.paragraphs.clear()
+            item.flow.paragraphs.addAll(parsed)
+        }
+        val styleChanged = item.flow.defaultFace != beforeFlow.defaultFace ||
+            item.flow.defaultSizePt != beforeFlow.defaultSizePt ||
+            item.flow.defaultColor != beforeFlow.defaultColor
+
+        if (textChanged || styleChanged) {
+            item.reflow()
+            follow.follow(Affine.IDENTITY)
+            follow.settle()
+            val afterFlow = item.flow.deepCopy()
+            val changedItems = listOf<CanvasItem>(item) + follow.items
+            document.itemsChanged(changedItems)
+            val replaceCmd = OnCanvas(document, ReplaceTextFlow(item, beforeFlow, afterFlow), listOf(item))
+            val cmd: Command = if (follow.items.isEmpty()) {
+                replaceCmd
+            } else {
+                CompositeCommand(listOf(replaceCmd, selection.commandFor(follow.items, follow.startSnapshots)))
+            }
+            history.push(cmd)
+            markDirty()
+            refresh()
+        } else {
+            document.itemChanged(item)
+        }
+        view.publish()
+    }
+
+    /** Put the overlay back over the open text box or label after its text, style or view moved. */
     private fun refreshField() {
+        val box = editingTextItem
+        if (box != null) {
+            val topLeft = viewport.contentToViewport(box.pos)
+            val f = com.xnotes.canvas.EditingField(
+                x = topLeft.x,
+                y = topLeft.y,
+                width = box.content.w.coerceAtLeast(TextItem.MIN_TEXT_WIDTH),
+                height = box.content.h,
+                fontPx = box.pointSize * com.xnotes.platform.AndroidText.POINTS_TO_PX,
+                zoom = viewport.zoom,
+                face = box.face,
+                rgba = box.rgba,
+                text = editingTextDraft,
+                rotation = 0.0,
+                centred = false,
+            )
+            editingField = f
+            textBar = com.xnotes.canvas.TextBar(f.screenBounds(), box.face, box.pointSize, editing = true)
+            return
+        }
         val shape = editingLabel
         val l = shape?.label
         val r = shape?.labelFrame()
@@ -1040,14 +1829,25 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     fun armInkColor(color: Rgba) {
         inkColor = color
+        editingTextItem?.let { box ->
+            box.color = color
+            refreshField()
+            return
+        }
         restyleLabel { it.copy(rgba = color) }
     }
 
-    /** Arm swatch [index], the same way the paged toolbar picks its ink; an open label takes it too. */
+    /** Arm swatch [index], the same way the paged toolbar picks its ink; an open label or text box takes it too. */
     fun pickColor(index: Int) {
         if (index !in toolbarColors.indices) return
         activeColorIndex = index
         inkColor = toolbarColors[index]
+        editingTextItem?.let { box ->
+            box.color = toolbarColors[index]
+            refreshField()
+            onToolStyleChanged?.invoke()
+            return
+        }
         restyleLabel { it.copy(rgba = toolbarColors[index]) }
         onToolStyleChanged?.invoke()
     }
@@ -1557,6 +2357,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     private fun publishOverlay() {
         hasSelection = !selection.isEmpty
         refreshSelectionMenu()
+        refreshScreenshotMenu()
         // The canvas has one paper, so the chrome takes one colour that reads on it.
         val accent = palette?.let { com.xnotes.canvas.ChromeInk.over(document.background.paperColor ?: it.paper, it.accent, it.isDark) } ?: InkPalette.DEFAULT
         val zoom = viewport.zoom
@@ -1583,6 +2384,18 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         interaction.bandRect?.let {
             parts += OverlayTessellator.band(it, zoom, accent, StrokeTessellator.DEFAULT_TOLERANCE, devicePxPerDp)
             bounds = it.outset(4.0 / zoom)
+        }
+        interaction.screenshotRect?.let { shot ->
+            parts += OverlayTessellator.screenshot(
+                rect = shot,
+                showHandles = interaction.mode != CanvasPointerMode.SHOT,
+                zoom = zoom,
+                accent = accent,
+                tolerance = StrokeTessellator.DEFAULT_TOLERANCE,
+                devicePxPerDp = devicePxPerDp,
+            )
+            val b = OverlayTessellator.screenshotBounds(shot, zoom)
+            bounds = bounds?.union(b) ?: b
         }
         val margin = OverlayTessellator.FRAME_MARGIN_PX / zoom
         interaction.connectorChrome()?.let { cc ->
@@ -1717,7 +2530,12 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
      * written to a file and the item keeps only that path, so a canvas full of photographs never
      * holds their pixels: each is decoded when drawn, at the size the screen can show.
      */
-    fun insertImage(bytes: ByteArray, atContent: com.xnotes.core.geometry.Pt? = null): Boolean {
+    fun insertImage(
+        bytes: ByteArray,
+        atContent: com.xnotes.core.geometry.Pt? = null,
+        selectAfter: Boolean = false,
+        targetLongestEdge: Double? = null,
+    ): Boolean {
         val dir = imageDir ?: return false
         val file = runCatching {
             java.io.File.createTempFile("img", null, dir).apply { writeBytes(bytes) }
@@ -1734,12 +2552,23 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         val visible = viewport.visibleContentRect()
         val maxW = visible.w * 0.6
         val maxH = visible.h * 0.6
-        val scale = minOf(1.0, maxW / iw, maxH / ih)
+        val scale = if (targetLongestEdge != null && targetLongestEdge > 0.0) {
+            val baseScale = targetLongestEdge / maxOf(iw, ih).toDouble().coerceAtLeast(1.0)
+            minOf(baseScale, maxW / iw, maxH / ih)
+        } else {
+            minOf(1.0, maxW / iw, maxH / ih)
+        }
         val w = iw * scale
         val h = ih * scale
         val centre = atContent ?: viewport.centerContent
         val rect = Rect(centre.x - w / 2.0, centre.y - h / 2.0, w, h)
-        commitItem(ImageItem(ImageData(file, size.width, size.height), rect, orientation = turn))
+        val item = ImageItem(ImageData(file, size.width, size.height), rect, orientation = turn)
+        commitItem(item)
+        if (selectAfter) {
+            selection.select(listOf(item))
+            refresh()
+            publishOverlay()
+        }
         return true
     }
 
@@ -1932,6 +2761,57 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         runCatching { view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
     }
 
+    private fun commitScribbleEraseSticky(
+        stroke: Stroke,
+        taken: List<CanvasItem>,
+        stickyTaken: Map<StickyNoteItem, Set<Stroke>>,
+    ) {
+        val stickyBefore = java.util.IdentityHashMap<StickyNoteItem, List<Stroke>>()
+        val modifiedStickies = ArrayList<StickyNoteItem>()
+        for ((note, removed) in stickyTaken) {
+            val before = note.strokes
+            val after = before.filter { it !in removed }
+            if (after.size != before.size) {
+                stickyBefore[note] = before
+                note.strokes = after
+                note.bumpRevision()
+                modifiedStickies.add(note)
+            }
+        }
+        val stickyHost = if (!stroke.isEmpty) {
+            val startPt = Pt(stroke.xAt(0), stroke.yAt(0))
+            document.items.lastOrNull {
+                it is StickyNoteItem && !it.locked && !it.collapsed && it.bodyRect().contains(startPt)
+            } as? StickyNoteItem
+        } else null
+        val cmds = ArrayList<Command>()
+        if (stickyHost != null) {
+            val hostBefore = stickyBefore.remove(stickyHost) ?: stickyHost.strokes
+            cmds += OnCanvas(document, ReplaceStickyStrokes(stickyHost, hostBefore + stroke, stickyHost.strokes), listOf(stickyHost))
+            if (taken.isNotEmpty()) {
+                val erase = EraseCanvasItems.capture(document, taken)
+                erase.redo()
+                cmds += erase
+            }
+            history.push(OnCanvas(document, AddStickyStroke(stickyHost, stroke), listOf(stickyHost)))
+        } else {
+            document.add(stroke)
+            history.push(AddCanvasItem(document, stroke))
+            val erase = EraseCanvasItems.capture(document, taken + stroke)
+            erase.redo()
+            cmds += erase
+        }
+        for ((note, before) in stickyBefore) {
+            cmds += OnCanvas(document, ReplaceStickyStrokes(note, before, note.strokes), listOf(note))
+        }
+        if (modifiedStickies.isNotEmpty()) document.itemsChanged(modifiedStickies)
+        history.push(cmds.singleOrNull() ?: CompositeCommand(cmds))
+        markDirty()
+        refresh()
+        view.publish()
+        runCatching { view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS) }
+    }
+
     /** Pen up: the finished stroke joins the document, and the edit joins the undo stack. */
     private fun commitStroke(stroke: Stroke) {
         // The commit message releases the wet buffers on the GL thread, so forget what was in them.
@@ -1940,7 +2820,14 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         val front = frontInk
         frontInk = false
         if (!front) {
-            if (wandEnabled && stroke.tool.isStroke) holdEphemeral(stroke) else commitItem(stroke)
+            if (wandEnabled && stroke.tool.isStroke) {
+                holdEphemeral(stroke)
+            } else if (attachStrokeToSticky(stroke)) {
+                scene.setWet(null, Rgba(0, 0, 0, 0), InkPass.OPAQUE, Rect(0.0, 0.0, 0.0, 0.0))
+                view.publish()
+            } else {
+                commitItem(stroke)
+            }
             return
         }
         pad.freeze()
@@ -1950,6 +2837,13 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         // The wand's ink never becomes a committed item, so there is nothing to hand it over to.
         if (wandEnabled && stroke.tool.isStroke) {
             holdEphemeral(stroke)
+            settleHeld()
+            val gen = handoffGen
+            view.publishThen { if (gen == handoffGen) pad.release() }
+            return
+        }
+        if (attachStrokeToSticky(stroke)) {
+            scene.setWet(null, Rgba(0, 0, 0, 0), InkPass.OPAQUE, Rect(0.0, 0.0, 0.0, 0.0))
             settleHeld()
             val gen = handoffGen
             view.publishThen { if (gen == handoffGen) pad.release() }
@@ -2176,8 +3070,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
     /** Keyboard shortcuts. Only the ones that mean something without pages. */
     fun handleKeyDown(e: android.view.KeyEvent): Boolean {
-        // An open label's field takes the keys; only Escape ends it.
-        if (editingLabel != null) {
+        // An open label or text box's field takes the keys; only Escape ends it.
+        if (editingLabel != null || editingTextItem != null) {
             if (e.keyCode != android.view.KeyEvent.KEYCODE_ESCAPE) return false
             commitText()
             return true
@@ -2202,7 +3096,10 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
             ctrl && e.keyCode == android.view.KeyEvent.KEYCODE_LEFT_BRACKET ->
                 arrange(if (shift) com.xnotes.core.model.Arrange.BACK else com.xnotes.core.model.Arrange.BACKWARD)
             e.keyCode == android.view.KeyEvent.KEYCODE_DEL || e.keyCode == android.view.KeyEvent.KEYCODE_FORWARD_DEL -> deleteSelection()
-            e.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE -> interaction.clearSelection()
+            e.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE -> {
+                interaction.clearScreenshot()
+                interaction.clearSelection()
+            }
             e.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT -> panStep(-1, 0)
             e.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> panStep(1, 0)
             e.keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP -> panStep(0, -1)
@@ -2241,6 +3138,7 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         this.palette = palette
         view.paperColor = document.background.paperColor ?: palette.paper
         view.accent = palette.accent
+        syncTextAutoColors()
         // The pills are meshed in the accent, so a new one means new triangles for each.
         val look = com.xnotes.core.model.AudioLook.current
         if (look != meshedAudioLook) {
@@ -2259,10 +3157,19 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         AudioRecording.stopFor(this) // closing the canvas places its recording
         AudioPlayback.closeFor(this)
         clearFading() // whatever was melting belongs to the outgoing canvas
-        // An open label belongs to the outgoing canvas too; its history goes with it.
+        cancelStickyFoldAnimation()
+        // An open label or text box belongs to the outgoing canvas too; its history goes with it.
         editingLabel?.labelHidden = false
         editingLabel = null
         labelBefore = null
+        editingTextItem = null
+        editingStickyNote = null
+        textBeforeFlow = null
+        textInitialDraft = ""
+        editingTextDraft = ""
+        textEditFollow = GlueFollow.NONE
+        boxStyleBaseline = null
+        scene.hiddenTextItem = null
         editingField = null
         textBar = null
         document.listener = null
@@ -2270,10 +3177,19 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
         next.listener = modelListener
         selection = CanvasSelection(next)
         hasSelection = false
+        screenshotMenu = null
         history.clear()
         interaction.resetGestureState()
         view.background = next.background
-        view.paperColor = next.background.paperColor ?: view.paperColor
+        view.paperColor = next.background.paperColor ?: palette?.paper ?: view.paperColor
+        val nextAuto = currentTextAutoColor()
+        if (lastTextAutoColor != nextAuto) {
+            lastTextAutoColor = nextAuto
+            textThemeVersion++
+        }
+        for (item in next.items) {
+            if (item is TextItem) item.bindAutoColor { currentTextAutoColor() }
+        }
         rebuildScene()
         appliedInitialView = false
         applyInitialView()
@@ -2380,7 +3296,8 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     fun setBackground(background: CanvasBackground) {
         document.background = background
         view.background = background
-        view.paperColor = background.paperColor ?: view.paperColor
+        view.paperColor = background.paperColor ?: palette?.paper ?: view.paperColor
+        syncTextAutoColors()
         markDirty()
     }
 
@@ -2390,8 +3307,11 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     // upright and leaves the box turned over it. The paged editor drops the selection for the same
     // reason, so both surfaces behave alike.
     fun undo() {
+        interaction.dismissLoopLasso()
         commitText() // a label being typed is the first thing undo takes back
         history.undo()
+        if (editingStickyNote != null && document.items.none { it === editingStickyNote }) editingStickyNote = null
+        interaction.clearScreenshot()
         interaction.clearSelection()
         markDirty()
         refresh()
@@ -2399,8 +3319,11 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     fun redo() {
+        interaction.dismissLoopLasso()
         commitText()
         history.redo()
+        if (editingStickyNote != null && document.items.none { it === editingStickyNote }) editingStickyNote = null
+        interaction.clearScreenshot()
         interaction.clearSelection()
         markDirty()
         refresh()
@@ -2408,13 +3331,14 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
     }
 
     private fun onViewChanged() {
-        if (editingLabel != null) refreshField()
-        // The connection marks are sized for the screen and only cover what is on it.
-        if (interaction.marking) publishOverlay()
+        if (editingLabel != null || editingTextItem != null) refreshField()
+        // Connection marks and screenshot chrome are sized for the screen in device pixels.
+        if (interaction.marking || interaction.screenshotRect != null) publishOverlay()
         document.lastView = viewport.toWaypoint()
         zoomPercent = Math.round(viewport.zoom * 100).toInt()
-        // The menu is anchored in viewport pixels, so a pan or a zoom moves it.
+        // The floating menus are anchored in viewport pixels, so a pan or a zoom moves them.
         refreshSelectionMenu()
+        refreshScreenshotMenu()
         // The minimap maps everything drawn, so its extent moves with the content, not the view.
         view.contentBounds = document.contentBounds()
     }
@@ -2439,6 +3363,9 @@ class InfiniteEditor(context: Context) : ToolPopupHost, SelectionMenuHost, LongP
 
         /** Longest a handover waits for a capture before giving the stroke back untimed. */
         const val CAPTURE_TIMEOUT_MS = 120L
+
+        /** Duration of the smooth fold/unfold transition when a foldable sticky note toggles. */
+        private const val STICKY_FOLD_ANIM_MS = 150.0
 
         /**
          * Ribbon points that have to settle before the wet stroke gives the scene another run.

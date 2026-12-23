@@ -22,7 +22,11 @@ import com.xnotes.core.model.paintPagePattern
 import com.xnotes.core.pal.Mark
 import com.xnotes.core.pal.Renderer
 import java.io.BufferedOutputStream
+import java.io.IOException
 import java.io.OutputStream
+
+/** Thrown when an infinite canvas has zero exportable items and an export refuses to emit a blank page. */
+class EmptyCanvasPdfException : IOException("Infinite canvas is empty")
 
 /**
  * Flattens an infinite canvas into a one-page PDF, the canvas counterpart of [PdfExporter].
@@ -43,11 +47,22 @@ object CanvasPdfExporter {
      *  dir, so a canvas carrying many large images can't exhaust the heap. */
     private const val SCRATCH_MAIN_MEM_BYTES = 32L * 1024 * 1024
 
+    /** Finite, non-audio items on [doc] that belong on an exported PDF page, in z-order. */
+    fun exportableItems(doc: InfiniteDocument): List<CanvasItem> =
+        doc.items.filter { it.paintBounds().isFinite() }.forExport()
+
+    /** True when [doc] holds at least one finite visual item to render into a PDF. */
+    fun hasExportableContent(doc: InfiniteDocument): Boolean =
+        exportableItems(doc).isNotEmpty()
+
     /**
      * [paperColor] fills the page (the on-screen paper: the canvas's own colour, or the theme's).
      * [onProgress] reports `(itemsDone, totalItems)`, starting at `(0, total)`, and [isCancelled] is
      * polled per item so a dense canvas can show a dialog and abort before [out] is written. The
      * file is tagged and titled [title].
+     *
+     * Unless [allowEmpty] is true, an empty canvas throws [EmptyCanvasPdfException] so user-facing
+     * PDF exports surface a clear message instead of silently writing a blank white sheet.
      */
     fun export(
         context: Context,
@@ -58,12 +73,19 @@ object CanvasPdfExporter {
         isCancelled: () -> Boolean = { false },
         title: String = doc.title,
         includeAnnotations: Boolean = true,
+        allowEmpty: Boolean = false,
     ) {
+        // An infinite canvas has no underlying imported PDF background — its items ARE the document.
+        @Suppress("UNUSED_PARAMETER")
+        val ignoredIncludeAnnotations = includeAnnotations
+        val items = exportableItems(doc)
+        if (items.isEmpty() && !allowEmpty) {
+            throw EmptyCanvasPdfException()
+        }
         PDFBoxResourceLoader.init(context.applicationContext)
         // A non-finite item is outside the page by construction (contentBounds skips it too), and
         // drawn anyway it would put a NaN coordinate into the content stream and corrupt the file.
         // Recordings are left out, and the page fits what is left.
-        val items = if (includeAnnotations) doc.items.filter { it.paintBounds().isFinite() }.forExport() else emptyList()
         val bounds = if (items.size == doc.itemCount) doc.contentBounds() else items.fold(null as Rect?) { acc, it -> acc?.union(it.paintBounds()) ?: it.paintBounds() }
         val layout = CanvasPdfLayout.of(bounds, doc.dpi)
         onProgress(0, items.size)

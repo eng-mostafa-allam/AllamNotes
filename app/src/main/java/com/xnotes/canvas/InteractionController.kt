@@ -13,8 +13,11 @@ import com.xnotes.core.geometry.Pt
 import com.xnotes.core.geometry.Rect
 import com.xnotes.core.history.AddItem
 import com.xnotes.core.history.AddItems
+import com.xnotes.core.history.AddStickyStroke
 import com.xnotes.core.history.Command
 import com.xnotes.core.history.CompositeCommand
+import com.xnotes.core.history.ReplaceStickyStrokes
+import com.xnotes.core.history.SetStickyCollapsed
 import com.xnotes.core.history.EraseItems
 import com.xnotes.core.history.History
 import com.xnotes.core.history.LockItems
@@ -41,6 +44,7 @@ import com.xnotes.core.model.Document
 import com.xnotes.core.model.DrawStyle
 import com.xnotes.core.model.EraseRule
 import com.xnotes.core.model.deepCopyAll
+import com.xnotes.core.model.withInternalConnectors
 import com.xnotes.core.model.GeoHandle
 import com.xnotes.core.model.AudioItem
 import com.xnotes.core.model.ImageItem
@@ -55,6 +59,7 @@ import com.xnotes.core.model.GlueFollow
 import com.xnotes.core.model.Labelled
 import com.xnotes.core.model.ShapeItem
 import com.xnotes.core.model.ShapeLabel
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.TapeHandle
 import com.xnotes.core.model.TapeItem
@@ -105,7 +110,7 @@ import com.xnotes.core.model.sourcePoint
 enum class PointerMode {
     IDLE, DRAW, ERASE, BAND, LASSO_DRAW, SHOT, SHAPE, MOVE, RESIZE, TRANSFORM, PAN, PINCH, FLOW_TEXT,
     TEXT_DRAG, RULER_MOVE, RULER_TRANSFORM, RULER_ROTATE, PDF_TEXT, VERTEX, POLYGON, CONNECT, JOINT, SLIDE, TAPE, ROOM,
-    ROOM_BUTTON, SHOT_RESIZE, SHOT_MOVE,
+    ROOM_BUTTON, SHOT_RESIZE, SHOT_MOVE, STICKY_DRAG,
 }
 
 /**
@@ -178,6 +183,8 @@ class InteractionController(
     private val onAddPageAtEnd: () -> Unit = {},
     /** A short haptic tick (e.g. the overscroll pull crossed the add-page threshold). */
     private val onHaptic: () -> Unit = {},
+    /** Smart floating Lasso button offered briefly after drawing a freehand closed loop around strokes. */
+    private val onLoopLassoPrompt: (LoopLassoPrompt?) -> Unit = {},
 ) {
     /** Whether the system clipboard currently holds an image (provided by the host). */
     var clipboardHasImage: () -> Boolean = { false }
@@ -203,6 +210,9 @@ class InteractionController(
 
     /** A finger tap that may land on an audio pill, at [pageLocal] on page [pageIndex]; true when one took it. */
     var onAudioTap: ((pageIndex: Int, pageLocal: Pt) -> Boolean)? = null
+
+    /** Fired when the user taps a sticky note's edit button or double-taps its body. */
+    var onEditStickyNote: ((pageIndex: Int, sticky: StickyNoteItem) -> Unit)? = null
 
     /**
      * A tap that may open a markup, at viewport point [at]: a pan tap ([withLink], so a menu can offer
@@ -343,8 +353,31 @@ class InteractionController(
     private var dwellEligible = false
     /** A mid-stroke snap auto-selected a shape; show its menu once the pen lifts (endDraw). */
     private var snappedSelectionPendingMenu = false
+    /** Live post-snap adjustment (while the pen/finger stays down right after hold-to-snap fires). */
+    private var snappedLiveItem: CanvasItem? = null
+    private var snappedLivePageIndex: Int = -1
+    private var snappedLiveBaseSnap: GeometrySnapshot? = null
+    private var snappedLiveAnchorLocal: Pt = Pt.ZERO
+    private var snappedLiveCenter: Pt = Pt.ZERO
+    private var snappedLiveBaseRadius: Double = 1.0
+    private var snappedLiveBaseAngle: Double = 0.0
+    private var snappedLiveMoveEnd: Boolean = true
+    private var snappedLiveFixedEnd: Pt = Pt.ZERO
+    private var snappedLiveMoved: Boolean = false
     /** This stroke began by dismissing an active selection; a bare tap then leaves no dot. */
     private var strokeDismissedSelection = false
+
+    // SMART FREEHAND CLOSED-LOOP -> LASSO PROMPT
+    private data class PendingLoopLasso(
+        val id: Long,
+        val pageIndex: Int,
+        val stroke: Stroke,
+        val polygonPage: List<Pt>,
+    )
+
+    private var pendingLoopLasso: PendingLoopLasso? = null
+    private var loopLassoSeq = 0L
+    private var loopLassoHideRunnable: Runnable? = null
 
     /** Segments the current stroke left behind on pages it has already walked off, so the whole
      *  crossing lifts and re-lays as one undo step. Empty for a stroke that stayed on its page. */
@@ -446,6 +479,8 @@ class InteractionController(
     /** AREA mode: each touched page's item list snapshotted on first contact this gesture, so the
      *  whole split-and-trim drag undoes/redoes as one [ReplacePageItems] step. */
     private val eraseSnapshots = linkedMapOf<Page, List<CanvasItem>>()
+    /** Expanded sticky notes whose attached handwriting strokes were erased during this drag. */
+    private val eraseStickySnapshots = java.util.IdentityHashMap<StickyNoteItem, List<Stroke>>()
     /** The text markups this erase took off, one [RemoveMarkup] each in the order taken, so undo puts them back in place. */
     private val eraseMarkups = mutableListOf<RemoveMarkup>()
     /** Filled shapes whose fill alone this erase took, with the fill each had. */
@@ -634,10 +669,31 @@ class InteractionController(
     /** Front-buffered wet ink, installed by the host when the device can do it. */
     var frontInk: FrontInk? = null
 
+    // STICKY NOTE ALWAYS-ON DRAG HANDLE & COLLAPSED PIN TAP/DRAG
+    private var stickyDragItem: StickyNoteItem? = null
+    private var stickyDragPageIndex: Int = -1
+    private var stickyDragWasPin: Boolean = false
+    private var stickyDragDownViewport: Pt = Pt.ZERO
+    private var stickyDragOriginContent: Pt = Pt.ZERO
+    private var stickyDragOffsetContent: Pt = Pt.ZERO
+    private var stickyDragExceededSlop: Boolean = false
+    private var stickyDragLifted: Boolean = false
+
+    // 150ms smooth fold/unfold animation for foldable sticky notes
+    private var stickyAnimItem: StickyNoteItem? = null
+    private var stickyAnimPageIndex: Int = -1
+    private var stickyAnimFrom: Rect? = null
+    private var stickyAnimTo: Rect? = null
+    private var stickyAnimStartMs: Long = 0L
+    private var stickyAnimProgress: Double = 1.0
+    private val stickyAnimFrame = android.view.Choreographer.FrameCallback { t -> stepStickyFoldAnim(t) }
+
     init {
         state.isLiftedItem = { item ->
             item === editingText || item === editingLabel || item in followed || frontInk?.holding(item) == true ||
-                selection.any { it.item === item } || item in insertSpace.lifted
+                selection.any { it.item === item } || item in insertSpace.lifted ||
+                (stickyDragLifted && item === stickyDragItem) ||
+                (stickyAnimItem === item)
         }
         // A selected fill under the typed text stays under the ink, moving with the drag.
         state.paintLiftedUnderText = { page, r ->
@@ -727,6 +783,9 @@ class InteractionController(
         if (touchTakenBack && e.actionMasked != MotionEvent.ACTION_DOWN) return true
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                // Any new touch on the canvas immediately hides the floating loop-to-lasso icon,
+                // leaving the drawn circle intact as ordinary ink.
+                dismissLoopLasso()
                 touchTakenBack = false
                 tapDown(e)
                 handleDown(e)
@@ -886,10 +945,11 @@ class InteractionController(
             readOnly -> Tool.PAN
             toolType == MotionEvent.TOOL_TYPE_ERASER -> Tool.ERASER
             buttonTool != null -> buttonTool
-            // While something is selected, the stylus grabs that selection (resize on a handle,
-            // move on the body) instead of inking through it, matching the finger. Off the
-            // selection a pen or tape draws and dismisses it (see beginDraw); the Shape tool only dismisses.
-            hasSelection && drawingIsStylus && (tool.isStroke || tool == Tool.SHAPE || tool == Tool.TAPE) &&
+            // While something is selected, the stylus (or finger when finger-draw is on) grabs that
+            // selection (resize on a handle, move on the outline/body) instead of inking through it.
+            // Off the selection a pen or tape dismisses it and passes through immediately to begin
+            // drawing the new stroke without losing the first touch (see beginDraw).
+            hasSelection && (drawingIsStylus || fingerDraws) && (tool.isStroke || tool == Tool.SHAPE || tool == Tool.TAPE) &&
                 drawingGrabsSelection(content) -> Tool.SELECT
             // A finger may grab/resize the ACTIVE selection even when finger-draw is off;
             // off the selection it still pans.
@@ -1004,6 +1064,17 @@ class InteractionController(
             if (effectiveTool != Tool.PAN) text.clear()
         }
 
+        // Always-active Sticky Note left-header drag grip & collapsed pin Tap-vs-Drag across all tools
+        // (yields only to an active selection's resize/rotate handle or an active frozen screenshot box).
+        if (!readOnly &&
+            !(tool == Tool.SCREENSHOT && fingerHitsCapture(content)) &&
+            !hitsActiveSelectionHandle(content) &&
+            tryBeginStickyControlGesture(content, Pt(vx, vy))
+        ) {
+            cancelLongPress()
+            return
+        }
+
         // Zoom-lock pan preference: swallow a single-finger pan when locked and set to "double"/"none".
         // The pointer stays free, so a long press still picks up an item or selects text.
         if (effectiveTool == Tool.PAN && !singleFingerPanAllowed()) {
@@ -1115,6 +1186,14 @@ class InteractionController(
             roomButton = null
             mode = PointerMode.IDLE
         }
+        if (mode == PointerMode.STICKY_DRAG) {
+            if (drawingIsStylus) return
+            if (e.pointerCount >= 2) {
+                abandonStickyControlGesture()
+                beginPinch(e)
+            }
+            return
+        }
         // A finger erase (finger-draw on) yields to a two-finger pinch: commit what was erased so
         // far as one undo step, then start the zoom. A stylus-eraser erase keeps ignoring incidental
         // finger/palm contact, so a resting hand never starts a zoom mid-erase.
@@ -1144,6 +1223,7 @@ class InteractionController(
             PointerMode.SHOT -> extendScreenshot(content)
             PointerMode.SHOT_RESIZE -> extendScreenshotResize(content)
             PointerMode.SHOT_MOVE -> extendScreenshotMove(content)
+            PointerMode.STICKY_DRAG -> extendStickyControlGesture(content, Pt(vx, vy))
             PointerMode.MOVE -> extendMove(content)
             PointerMode.RESIZE -> extendResize(content)
             PointerMode.TRANSFORM -> extendTransform(content)
@@ -1231,6 +1311,7 @@ class InteractionController(
             PointerMode.SHOT -> endScreenshot()
             PointerMode.SHOT_RESIZE -> endScreenshotAdjust()
             PointerMode.SHOT_MOVE -> endScreenshotAdjust()
+            PointerMode.STICKY_DRAG -> endStickyControlGesture(content)
             PointerMode.MOVE -> endMove(content)
             PointerMode.RESIZE -> endResize()
             PointerMode.TRANSFORM -> endTransform()
@@ -1341,6 +1422,8 @@ class InteractionController(
 
     private fun tryLinkTap(content: Pt): Boolean {
         state.pageIndexAtContent(content)?.let { i ->
+            // A sticky note's pin / header controls take a tap first.
+            if (tapStickyNoteAt(i, state.toPageSpace(i, content))) return true
             // A tape lies over whatever else the tap could reach, so it takes the tap first.
             if (peelTapeAt(i, state.toPageSpace(i, content))) return true
             if (onAudioTap?.invoke(i, state.toPageSpace(i, content)) == true) return true
@@ -1422,6 +1505,14 @@ class InteractionController(
     private fun extendDraw(e: MotionEvent) {
         val idx = e.findPointerIndex(drawingPointerId)
         if (idx < 0) return
+        // Live post-snap adjustment: while the user keeps touching after hold-to-snap fires,
+        // continuously track pointer movement to adjust line length/angle or shape scale/rotation.
+        if (snappedLiveItem != null) {
+            val vx = e.getX(idx).toDouble()
+            val vy = e.getY(idx).toDouble()
+            updateLiveSnappedShape(Pt(vx, vy))
+            return
+        }
         for (h in 0 until e.historySize) {
             addStrokePoint(
                 e.getHistoricalX(idx, h).toDouble(),
@@ -1607,6 +1698,25 @@ class InteractionController(
         cancelDwell()
         dwellEligible = false
         val idx = e.findPointerIndex(drawingPointerId).coerceAtLeast(0)
+        if (snappedLiveItem != null) {
+            // Finalize live post-snap adjustment; shape remains in temporary selection with Control Handles.
+            val vx = e.getX(idx).toDouble()
+            val vy = e.getY(idx).toDouble()
+            updateLiveSnappedShape(Pt(vx, vy))
+            clearSnappedLiveState()
+            strokeDismissedSelection = false
+            liveStroke = null
+            strokePageIndex = null
+            mode = PointerMode.IDLE
+            selObb = selectionBox()
+            if (snappedSelectionPendingMenu) {
+                snappedSelectionPendingMenu = false
+                refreshSelectionMenu()
+            }
+            onContentChanged()
+            requestRender()
+            return
+        }
         addStrokePoint(
             e.getX(idx).toDouble(), e.getY(idx).toDouble(),
             if (drawingIsStylus) e.getPressure(idx).toDouble() else 1.0, e.eventTime, force = true,
@@ -1615,14 +1725,29 @@ class InteractionController(
         // skipped and the freehand stroke is intentionally not also committed.
         val stroke = liveStroke
         val pi = strokePageIndex
+        var loopCandidateStroke: Stroke? = null
+        var loopCandidatePage: Int? = null
+        var loopCandidatePath: List<Pt>? = null
         if (stroke != null && pi != null && !stroke.isEmpty) {
             // The pen is up: rebuild with lift-time rules on (a dot-sized calligraphy stroke
             // takes the nib's broad face) before the stroke is committed or held for fading.
             stroke.finished = true
             stitchCrossedSpeedWidths(stroke)
+            val eligibleForLoopLasso = !wandMode &&
+                !stroke.straight &&
+                stroke.tool.isStroke &&
+                stroke.tool != Tool.HIGHLIGHTER &&
+                crossedSegments.isEmpty()
+            val rawLoopPath = if (eligibleForLoopLasso) {
+                List(stroke.sampleCount) { Pt(stroke.xAt(it), stroke.yAt(it)) }
+            } else {
+                null
+            }
             when {
                 // A bare tap whose only job was to dismiss the selection: drop the dot it would leave.
                 strokeDismissedSelection && tapCandidate -> Unit
+                // A bare tap on a sticky note's pin / header buttons toggles or opens it with no stray dot.
+                tapCandidate && e.eventTime - tapDownTime < LONG_PRESS_MS && tapStickyNoteAt(pi, Pt(stroke.xAt(0), stroke.yAt(0))) -> Unit
                 // A bare tap on tape peels it back or covers it again, and leaves no dot.
                 tapCandidate && e.eventTime - tapDownTime < LONG_PRESS_MS && peelTapeAt(pi, Pt(stroke.xAt(0), stroke.yAt(0))) -> Unit
                 wandMode && stroke.tool.isStroke -> {
@@ -1635,7 +1760,15 @@ class InteractionController(
                     scheduleFade()
                 }
                 scribbleErase(stroke, pi) -> Unit
-                else -> pushStrokeEdit(fileStroke(stroke, pi))
+                attachStrokeToSticky(stroke, pi) -> Unit
+                else -> {
+                    pushStrokeEdit(fileStroke(stroke, pi))
+                    if (rawLoopPath != null) {
+                        loopCandidateStroke = stroke
+                        loopCandidatePage = pi
+                        loopCandidatePath = rawLoopPath
+                    }
+                }
             }
         }
         // Nothing was committed here (a dismissing tap, or ephemeral ink), but a crossing may
@@ -1653,7 +1786,82 @@ class InteractionController(
         if (snappedSelectionPendingMenu) {
             snappedSelectionPendingMenu = false
             refreshSelectionMenu()
+        } else if (loopCandidateStroke != null && loopCandidatePage != null && loopCandidatePath != null) {
+            // Only freehand strokes (never Shape-Snapped shapes) can offer the floating Lasso button.
+            maybeOfferLoopLasso(loopCandidateStroke, loopCandidatePage, loopCandidatePath)
         }
+        requestRender()
+    }
+
+    /**
+     * Checks whether the just-committed freehand [stroke] forms a closed loop enclosing existing
+     * strokes/items on [pageIndex]; if so, offers the compact floating Lasso icon for ~2.5s.
+     */
+    private fun maybeOfferLoopLasso(stroke: Stroke, pageIndex: Int, rawPath: List<Pt>) {
+        if (readOnly || selection.isNotEmpty()) return
+        val page = state.document.pages.getOrNull(pageIndex) ?: return
+        val dpPerUnit = state.zoom / state.devicePxPerDp.coerceAtLeast(1e-9)
+        val polyPage = FreehandLoopDetector.detectClosedLoop(rawPath, dpPerUnit) ?: return
+        if (!FreehandLoopDetector.enclosesAnyItem(polyPage, page.items, exclude = stroke)) return
+
+        val boundsContent = state.fromPageSpaceRect(pageIndex, Rect.bounding(polyPage))
+        val tl = state.contentToViewport(Pt(boundsContent.left, boundsContent.top))
+        val br = state.contentToViewport(Pt(boundsContent.right, boundsContent.bottom))
+        val boundsViewport = Rect.fromPoints(tl, br)
+
+        dismissLoopLasso()
+        val id = ++loopLassoSeq
+        pendingLoopLasso = PendingLoopLasso(id, pageIndex, stroke, polyPage)
+        onLoopLassoPrompt(LoopLassoPrompt(id, boundsViewport))
+        val r = Runnable { dismissLoopLasso() }
+        loopLassoHideRunnable = r
+        handler.postDelayed(r, LOOP_LASSO_TIMEOUT_MS)
+    }
+
+    /** Hides any active floating loop-to-lasso button immediately, keeping the drawn circle intact. */
+    fun dismissLoopLasso() {
+        loopLassoHideRunnable?.let { handler.removeCallbacks(it) }
+        loopLassoHideRunnable = null
+        if (pendingLoopLasso != null) {
+            pendingLoopLasso = null
+            onLoopLassoPrompt(null)
+        }
+    }
+
+    /**
+     * Triggered when the user taps the floating Lasso icon: immediately deletes the freehand
+     * circle stroke and selects every enclosed item with the Lasso selection rule.
+     */
+    fun acceptLoopLasso() {
+        val pending = pendingLoopLasso ?: return
+        dismissLoopLasso()
+        val page = state.document.pages.getOrNull(pending.pageIndex) ?: return
+        val stroke = pending.stroke
+        val removed = page.items.removeAll { it === stroke }
+        if (removed) {
+            frontInk?.dropHeld(stroke)
+            repairRegion(page, stroke.paintBounds())
+            // Pop the circle's AddItem from the undo top so Undo won't resurrect the discarded loop;
+            // fall back to an explicit EraseItems if another edit landed in between.
+            val popped = history.takeLastWhile { it is AddItem && it.added().singleOrNull() === stroke }
+            if (popped.isEmpty()) {
+                history.push(EraseItems(listOf(page to stroke)))
+            }
+            state.document.dirty = true
+        }
+        val polyContent = pending.polygonPage.map { state.fromPageSpace(pending.pageIndex, it) }
+        val drawable = state.drawablePageRange()
+        val members = SelectionMath.lassoMembers(state.document.pages, state.pageRects, polyContent) { i, p ->
+            state.toPageSpace(i, p)
+        }.filter { it.pageIndex in drawable && it.item !== stroke }
+        if (members.isNotEmpty()) {
+            setSelection(members)
+            refreshSelectionMenu()
+        } else {
+            clearSelection()
+        }
+        onHaptic()
+        onContentChanged()
         requestRender()
     }
 
@@ -1715,15 +1923,17 @@ class InteractionController(
         val shape = rec.toShape(
             color, strokeWidth, shapeConfig.fillFor(rec.kind, color), stroke.config.neon, stroke.config.neonStrength,
             dashed, stroke.config.dashLength, stroke.config.dashGap,
-        )
+        ).also { it.isShapeSnapped = true }
         commitSnapped(stroke, pageIndex, shape)
     }
 
-    /** Swap the live [stroke] for [item], as one undoable add, and select it. */
+    /** Swap the live [stroke] for [item], as one undoable add, enter live post-snap adjustment, and select it. */
     private fun commitSnapped(stroke: Stroke, pageIndex: Int, item: CanvasItem) {
         val page = state.document.pages.getOrNull(pageIndex) ?: return
+        val penLocal = stroke.tip?.let { Pt(it.x, it.y) }
+            ?: stroke.samples.lastOrNull()?.let { Pt(it.x, it.y) }
+            ?: state.toPageSpace(pageIndex, state.viewportToContent(dwellAnchor))
         page.items.add(item)
-        state.appendToCache(page, item)
         history.push(AddItem(page, item))
         state.document.dirty = true
         // The stroke was never added to the page, so clearing liveStroke makes the live ink preview
@@ -1731,13 +1941,74 @@ class InteractionController(
         liveStroke = null
         dwellEligible = false
         cancelDwell()
-        // Auto-select the new shape so it can be resized right away. The menu only shows once the
-        // gesture settles, so flag it for the pen lift (endDraw) rather than mid-stroke here.
+        // Auto-select the new shape (lifted out of cache) with clear Control Handles.
         setSelection(listOf(Selected(pageIndex, item)))
+        // Arm live adjustment while the finger/stylus remains held down before lifting.
+        snappedLiveItem = item
+        snappedLivePageIndex = pageIndex
+        snappedLiveBaseSnap = item.snapshotGeometry()
+        snappedLiveAnchorLocal = penLocal
+        snappedLiveMoved = false
+        if (item is ShapeItem && item.shape.isEndpointShape) {
+            val distToEnd = penLocal.distanceTo(item.end)
+            val distToStart = penLocal.distanceTo(item.start)
+            snappedLiveMoveEnd = distToEnd <= distToStart
+            snappedLiveFixedEnd = if (snappedLiveMoveEnd) item.start else item.end
+        } else {
+            val center = item.bounds().center
+            snappedLiveCenter = center
+            snappedLiveBaseRadius = penLocal.distanceTo(center).coerceAtLeast(12.0)
+            snappedLiveBaseAngle = atan2(penLocal.y - center.y, penLocal.x - center.x)
+        }
         snappedSelectionPendingMenu = true
         onContentChanged()
         onHaptic()
         requestRender()
+    }
+
+    /** Adjust the just-snapped line/shape live as the pointer moves before touch-up. */
+    private fun updateLiveSnappedShape(viewportPt: Pt) {
+        val item = snappedLiveItem ?: return
+        val pi = snappedLivePageIndex
+        if (state.pageRects.getOrNull(pi) == null) return
+        val local = state.toPageSpace(pi, state.viewportToContent(viewportPt))
+        val deadzone = (SHAPE_DWELL_SLOP / state.zoom).coerceAtLeast(2.0)
+        if (!snappedLiveMoved) {
+            if (local.distanceTo(snappedLiveAnchorLocal) < deadzone) return
+            snappedLiveMoved = true
+        }
+        if (item is ShapeItem && item.shape.isEndpointShape) {
+            val anchor = snappedLiveFixedEnd
+            val target = ResizeMath.snapAxis(anchor, local)
+            if (snappedLiveMoveEnd) item.end = target else item.start = target
+        } else {
+            val base = snappedLiveBaseSnap ?: return
+            val center = snappedLiveCenter
+            val r = local.distanceTo(center).coerceAtLeast(4.0)
+            val scale = (r / snappedLiveBaseRadius).coerceIn(0.15, 8.0)
+            val angleNow = atan2(local.y - center.y, local.x - center.x)
+            var dAngle = angleNow - snappedLiveBaseAngle
+            while (dAngle > Math.PI) dAngle -= 2.0 * Math.PI
+            while (dAngle < -Math.PI) dAngle += 2.0 * Math.PI
+            // Small angular deadzone so pure radial scaling doesn't wobble rotation.
+            if (abs(dAngle) < 0.08) dAngle = 0.0
+            // Snap close to 90° steps for crisp orientation.
+            val q = round(dAngle / (Math.PI / 2.0)) * (Math.PI / 2.0)
+            if (abs(dAngle - q) < 0.05) dAngle = q
+            item.restoreGeometry(base)
+            val t = Affine.rotateAbout(center, dAngle).compose(Affine.scaleAbout(center, scale, scale))
+            item.applyTransform(t)
+        }
+        selObb = selectionBox()
+        state.document.dirty = true
+        requestRender()
+    }
+
+    private fun clearSnappedLiveState() {
+        snappedLiveItem = null
+        snappedLivePageIndex = -1
+        snappedLiveBaseSnap = null
+        snappedLiveMoved = false
     }
 
     /**
@@ -1757,12 +2028,25 @@ class InteractionController(
         val reach = Rect.bounding(path).outset(radius)
         val candidates = ArrayList<Any>()
         page.items.filterTo(candidates) { EraseRule.erasable(it) && it.paintBounds().intersects(reach) }
+        val stickyTargets = ArrayList<Pair<StickyNoteItem, Stroke>>()
+        for (item in page.items) {
+            if (item is StickyNoteItem && !item.locked && !item.collapsed && item.bodyRect().intersects(reach)) {
+                for (st in item.strokes) {
+                    if (st.paintBounds().intersects(reach)) {
+                        val pair = item to st
+                        stickyTargets.add(pair)
+                        candidates.add(pair)
+                    }
+                }
+            }
+        }
         if (eraser.eraseMarkups) candidates.addAll(page.markups)
         val ptPerPx = 72.0 / state.document.dpi
         // A scribble is ink, so it takes only lines, never a fill.
         val taken = Scribble.taken(passes, radius, candidates) { c, x, y, r ->
             when (c) {
                 is CanvasItem -> EraseRule.touchesLine(c, x, y, r)
+                is Pair<*, *> -> (c.second as? Stroke)?.let { EraseRule.touchesLine(it, x, y, r) } == true
                 is TextMarkup -> page.sourcePoint(Pt(x, y))?.let { at -> MarkupPainter.touches(c, at.x * ptPerPx, at.y * ptPerPx, r * ptPerPx) } == true
                 else -> false
             }
@@ -1770,20 +2054,54 @@ class InteractionController(
         if (taken.isEmpty()) return false
         simplifyForCommit(stroke)
         val items = taken.filterIsInstance<CanvasItem>().sortedBy { item -> page.items.indexOfFirst { it === item } }
+        val takenStickyByNote = java.util.IdentityHashMap<StickyNoteItem, MutableSet<Stroke>>()
+        for (entry in taken) {
+            if (entry is Pair<*, *>) {
+                val note = entry.first as? StickyNoteItem ?: continue
+                val st = entry.second as? Stroke ?: continue
+                takenStickyByNote.getOrPut(note) { java.util.Collections.newSetFromMap(java.util.IdentityHashMap()) }.add(st)
+            }
+        }
         var dirty: Rect? = null
         for (item in items) {
             page.items.remove(item)
             val b = item.paintBounds()
             dirty = dirty?.union(b) ?: b
         }
+        val stickyBefore = java.util.IdentityHashMap<StickyNoteItem, List<Stroke>>()
+        for ((note, removedStrokes) in takenStickyByNote) {
+            val before = note.strokes
+            val after = before.filter { it !in removedStrokes }
+            if (after.size != before.size) {
+                stickyBefore[note] = before
+                note.strokes = after
+                note.bumpRevision()
+                val b = note.paintBounds()
+                dirty = dirty?.union(b) ?: b
+            }
+        }
         dirty?.let { if (!state.repairRegion(page, it.outset(REPAIR_PAD))) state.invalidatePage(page) }
         // The scribble rides with the erase, so undoing it comes back on top of the ink, as drawn.
+        val stickyHost = if (!stroke.isEmpty) expandedStickyBodyAt(pageIndex, Pt(stroke.xAt(0), stroke.yAt(0))) else null
         val cmds = ArrayList<Command>()
-        cmds += EraseItems(items.map { page to it } + (page to stroke))
+        if (stickyHost != null) {
+            val hostBefore = stickyBefore.remove(stickyHost) ?: stickyHost.strokes
+            cmds += ReplaceStickyStrokes(stickyHost, hostBefore + stroke, stickyHost.strokes)
+            if (items.isNotEmpty()) cmds += EraseItems(items.map { page to it })
+        } else {
+            cmds += EraseItems(items.map { page to it } + (page to stroke))
+        }
+        for ((note, before) in stickyBefore) {
+            cmds += ReplaceStickyStrokes(note, before, note.strokes)
+        }
         val marks = taken.filterIsInstance<TextMarkup>()
         for (m in marks) cmds += RemoveMarkup(page, m).also { it.redo() }
         if (marks.isNotEmpty()) state.rebakeBackground(page, emptyList())
-        history.push(AddItem(page, stroke))
+        if (stickyHost != null) {
+            history.push(AddStickyStroke(stickyHost, stroke))
+        } else {
+            history.push(AddItem(page, stroke))
+        }
         history.push(cmds.singleOrNull() ?: CompositeCommand(cmds))
         state.document.dirty = true
         onContentChanged()
@@ -1805,6 +2123,7 @@ class InteractionController(
     private fun beginErase(vx: Double, vy: Double) {
         eraseRemovals.clear()
         eraseSnapshots.clear()
+        eraseStickySnapshots.clear()
         eraseMarkups.clear()
         eraseUnfilled.clear()
         mode = PointerMode.ERASE
@@ -1860,6 +2179,7 @@ class InteractionController(
      *  delete). Returns the repaint region, or null if nothing changed. */
     private fun eraseStrokesFromPage(page: Page, cx: Double, cy: Double, radius: Double): Rect? {
         var dirty = unfillOnPage(page, cx, cy, radius)
+        eraseStickyStrokesOnPage(page, cx, cy, radius, area = false)?.let { dirty = dirty?.union(it) ?: it }
         val toRemove = page.items.filter { EraseRule.takes(it, cx, cy, radius) }
         if (toRemove.isEmpty()) return dirty
         for (item in toRemove) {
@@ -1876,6 +2196,7 @@ class InteractionController(
      *  the repaint region, or null if nothing changed. */
     private fun eraseAreaFromPage(page: Page, cx: Double, cy: Double, radius: Double): Rect? {
         var dirty = unfillOnPage(page, cx, cy, radius)
+        eraseStickyStrokesOnPage(page, cx, cy, radius, area = true)?.let { dirty = dirty?.union(it) ?: it }
         var i = 0
         while (i < page.items.size) {
             val item = page.items[i]
@@ -1942,6 +2263,10 @@ class InteractionController(
             cmds += EraseItems(eraseRemovals.toList())
         }
         cmds += eraseMarkups
+        for ((sticky, before) in eraseStickySnapshots) {
+            val after = sticky.strokes.toList()
+            if (after != before) cmds += ReplaceStickyStrokes(sticky, before, after)
+        }
         if (cmds.isNotEmpty()) {
             history.push(cmds.singleOrNull() ?: CompositeCommand(cmds))
             state.document.dirty = true
@@ -1949,6 +2274,7 @@ class InteractionController(
         }
         eraseRemovals.clear()
         eraseSnapshots.clear()
+        eraseStickySnapshots.clear()
         eraseMarkups.clear()
         eraseUnfilled.clear()
         eraserCursor = null
@@ -2000,6 +2326,9 @@ class InteractionController(
     private fun selectionResizeHandles(): List<ResizeHandle> {
         val endpoint = singleEndpointShape()
         if (endpoint != null) return endpointHandles(endpoint)
+        if (selection.isNotEmpty() && selection.all { (it.item as? StickyNoteItem)?.collapsed == true }) {
+            return emptyList()
+        }
         val all = selectionChromeBox()?.let { ResizeMath.obbHandles(it) } ?: return emptyList()
         // A pill scales by its corners and lengthens by its sides; nothing stretches it upright.
         // Nor does a text box have a height to drag: its text decides that.
@@ -2123,7 +2452,14 @@ class InteractionController(
         if (selection.isEmpty()) return false
         loneConnector()?.let { sel ->
             if (state.pageRects.getOrNull(sel.pageIndex) == null) return false
-            val edit = ConnectorEdit.grab(sel.item as ConnectorItem, state.toPageSpace(sel.pageIndex, content), dotReach()) ?: return false
+            val c = sel.item as ConnectorItem
+            val local = state.toPageSpace(sel.pageIndex, content)
+            val edit = ConnectorEdit.grab(c, local, dotReach())
+                ?: if ((c.start.glued || c.end.glued) && !c.labelContains(local) && c.touches(local, OUTLINE_GRAB / state.zoom)) {
+                    ConnectorEdit.grabBody(c, local)
+                } else {
+                    null
+                } ?: return false
             beginJoint(sel, edit, content)
             return true
         }
@@ -2141,6 +2477,12 @@ class InteractionController(
             beginResize(endpoint, id)
             return true
         }
+        val loneSticky = selection.singleOrNull()?.takeIf { it.item is StickyNoteItem && !it.item.collapsed }
+        if (loneSticky != null) {
+            val id = ResizeMath.hitHandle(selectionResizeHandles(), content, tol) ?: return false
+            beginResize(loneSticky, id)
+            return true
+        }
         val id = ResizeMath.hitHandle(selectionResizeHandles(), content, tol) ?: return false
         beginTransform(id, content)
         return true
@@ -2149,6 +2491,10 @@ class InteractionController(
     private fun beginSelect(content: Pt) {
         if (tryGrabSelectionHandle(content)) return
         if (trySlideLabel(content)) return
+        // Tapping an expanded sticky note's collapse/edit button works even while selected.
+        state.pageIndexAtContent(content)?.let { pi ->
+            if (tapStickyHeaderButtonAt(pi, state.toPageSpace(pi, content))) return
+        }
         // Inside the settled selection the press moves it, whatever it landed on. Hit-testing
         // first would re-pick the stroke under the finger, and you meant to drag what is
         // selected, not to select what happens to sit inside it.
@@ -2162,6 +2508,20 @@ class InteractionController(
             val hit = SelectionMath.pick(state.document.pages[pageIndex].items, local, pickReach()) { !it.locked }
             if (hit != null) {
                 if (selection.none { it.item === hit }) setSelection(listOf(Selected(pageIndex, hit)))
+                // Item 31: Dragging the body of a glued connector bends/slides its route while
+                // keeping both ends attached; only grabbing Grab.START / Grab.END detaches an end.
+                if (hit is ConnectorItem && (hit.start.glued || hit.end.glued)) {
+                    val sel = loneConnector()
+                    if (sel != null) {
+                        val edit = ConnectorEdit.grab(hit, local, dotReach())
+                            ?: if (!hit.labelContains(local)) ConnectorEdit.grabBody(hit, local) else null
+                        if (edit != null) {
+                            beginJoint(sel, edit, content)
+                            return
+                        }
+                        if (trySlideLabel(content)) return
+                    }
+                }
                 beginMove(content)
                 return
             }
@@ -2364,12 +2724,22 @@ class InteractionController(
     // --- MOVE ---
 
     private fun beginMove(content: Pt) {
+        // Item 31: Never detach or free-move a lone glued connector when dragged by its wire body.
+        val lone = loneConnector()
+        val loneConn = lone?.item as? ConnectorItem
+        if (lone != null && loneConn != null && (loneConn.start.glued || loneConn.end.glued) &&
+            state.pageRects.getOrNull(lone.pageIndex) != null
+        ) {
+            val local = state.toPageSpace(lone.pageIndex, content)
+            val edit = ConnectorEdit.grab(loneConn, local, dotReach()) ?: ConnectorEdit.grabBody(loneConn, local)
+            beginJoint(lone, edit, content)
+            return
+        }
         textTapEdits = false
         mode = PointerMode.MOVE
         moveOrigin = content
         moveOffset = Pt.ZERO
-        // A lone connector dragged by its line lets go of what it joined; anything else keeps it.
-        val lone = loneConnector()
+        // A lone unglued connector moves freely; anything else keeps its glue.
         looseBefore = lone?.item?.snapshotGeometry()
         beginFollow(rigid = true, pin = lone == null)
         onSelectionMenu(null) // hide while dragging
@@ -2399,8 +2769,8 @@ class InteractionController(
                 f.settle()
             }
             selObb = selObb?.translate(moveOffset.x, moveOffset.y)
-            // A lone connector let go: recorded whole, so undo glues it back.
-            val loose = loneConnector()?.item as? ConnectorItem
+            // Item 31: Never detach a glued connector during MOVE; only unglued connectors move free.
+            val loose = (loneConnector()?.item as? ConnectorItem)?.takeUnless { it.start.glued || it.end.glued }
             val looseWas = looseBefore
             if (loose != null) loose.letGo()
             val moving = items.filter { it !in followed && !(loose != null && it === loose) }
@@ -2452,6 +2822,10 @@ class InteractionController(
         val local = state.toPageSpace(resizePageIndex, content)
         when (item) {
             is ImageItem -> item.setGeometry(RectHandle(ResizeMath.resizeImage(item.rect, handle, local)))
+            is StickyNoteItem -> {
+                item.setGeometry(RectHandle(ResizeMath.resizeSticky(item.rect, handle, local)))
+                selObb = selectionBox()
+            }
             is TapeItem -> {
                 val s = item.shape
                 val (a, b) = ResizeMath.resizeOpenShape(s.points[0], s.points[1], handle, local)
@@ -2704,7 +3078,7 @@ class InteractionController(
         }
         // A pill stops at its smallest by itself, so its box is read back from it; and a text
         // box is as tall as its text sets, whatever the handle asked for.
-        if (txItems.isNotEmpty() && (txItems.all { it.item is AudioItem } || txItems.all { it.item is TextItem })) selObb = selectionBox()
+        if (txItems.isNotEmpty() && (txItems.all { it.item is AudioItem } || txItems.all { it.item is TextItem } || txItems.all { it.item is StickyNoteItem })) selObb = selectionBox()
         for ((pi, f) in follows) {
             if (state.pageRects.getOrNull(pi) == null) continue
             f.follow(state.affineToPageSpace(pi, world))
@@ -2893,6 +3267,324 @@ class InteractionController(
         if (!state.isLiftedItem(tape)) repairRegion(state.document.pages[pi], tape.paintBounds())
         requestRender()
         return true
+    }
+
+    // --- STICKY NOTES ---
+
+    private fun stickyReach(): Double = (12.0 * state.devicePxPerDp / state.zoom).coerceAtLeast(10.0)
+
+    /** Runs a smooth ~150ms cubic ease-out fold/unfold overlay animation with only 2 cache repairs total. */
+    fun animateStickyFold(pageIndex: Int, sticky: StickyNoteItem, fromBounds: Rect, toBounds: Rect) {
+        val page = state.document.pages.getOrNull(pageIndex) ?: return
+        finishStickyFoldAnimImmediate()
+        stickyAnimItem = sticky
+        stickyAnimPageIndex = pageIndex
+        stickyAnimFrom = fromBounds
+        stickyAnimTo = toBounds
+        stickyAnimStartMs = System.nanoTime() / 1_000_000L
+        stickyAnimProgress = 0.0
+        repairRegion(page, fromBounds.union(toBounds).outset(REPAIR_PAD))
+        requestRender()
+        val posted = runCatching {
+            android.view.Choreographer.getInstance().postFrameCallback(stickyAnimFrame)
+            true
+        }.getOrDefault(false)
+        if (!posted) finishStickyFoldAnimImmediate()
+    }
+
+    private fun stepStickyFoldAnim(frameTimeNanos: Long) {
+        val sticky = stickyAnimItem ?: return
+        val now = frameTimeNanos / 1_000_000L
+        val raw = ((now - stickyAnimStartMs).toDouble() / STICKY_FOLD_ANIM_MS).coerceIn(0.0, 1.0)
+        if (raw >= 1.0) {
+            finishStickyFoldAnimImmediate()
+            return
+        }
+        val inv = 1.0 - raw
+        stickyAnimProgress = 1.0 - inv * inv * inv
+        requestRender()
+        runCatching { android.view.Choreographer.getInstance().postFrameCallback(stickyAnimFrame) }
+    }
+
+    private fun finishStickyFoldAnimImmediate() {
+        runCatching { android.view.Choreographer.getInstance().removeFrameCallback(stickyAnimFrame) }
+        val sticky = stickyAnimItem ?: return
+        val pi = stickyAnimPageIndex
+        val from = stickyAnimFrom
+        val to = stickyAnimTo
+        stickyAnimItem = null
+        stickyAnimPageIndex = -1
+        stickyAnimFrom = null
+        stickyAnimTo = null
+        stickyAnimProgress = 1.0
+        val page = state.document.pages.getOrNull(pi)
+        if (page != null && !state.isLiftedItem(sticky)) {
+            val dirty = when {
+                from != null && to != null -> from.union(to)
+                else -> sticky.paintBounds()
+            }
+            repairRegion(page, dirty.outset(REPAIR_PAD))
+        }
+        requestRender()
+    }
+
+    private fun hitsActiveSelectionHandle(content: Pt): Boolean {
+        if (selection.isEmpty()) return false
+        val tol = HANDLE_HIT / state.zoom
+        if (selectionRotatePoint()?.let { it.distanceTo(content) <= tol } == true) return true
+        val endpoint = singleEndpointShape()
+        if (endpoint != null) return ResizeMath.hitHandle(endpointHandles(endpoint), content, tol) != null
+        return ResizeMath.hitHandle(selectionResizeHandles(), content, tol) != null
+    }
+
+    /**
+     * Checks whether [content] lands on the topmost [StickyNoteItem]'s collapsed pin (`hitPin`) or
+     * expanded header drag grip (`hitDragGrip`). Works in every tool (including Pen/Highlighter/Pan)
+     * without drawing stray ink dots or forcing a tool switch.
+     */
+    private fun tryBeginStickyControlGesture(content: Pt, downViewport: Pt): Boolean {
+        val pi = state.pageIndexAtContent(content) ?: return false
+        val page = state.document.pages.getOrNull(pi) ?: return false
+        val local = state.toPageSpace(pi, content)
+        val reach = stickyReach()
+        var matched: StickyNoteItem? = null
+        var isPin = false
+        for (i in page.items.indices.reversed()) {
+            val item = page.items[i] as? StickyNoteItem ?: continue
+            if (item.collapsed) {
+                if (item.hitPin(local, reach)) {
+                    matched = item
+                    isPin = true
+                    break
+                }
+            } else {
+                if (item.hitCollapseButton(local, reach) || item.hitEditButton(local, reach)) {
+                    return false
+                }
+                if (!item.locked && item.hitDragGrip(local, reach)) {
+                    matched = item
+                    isPin = false
+                    break
+                }
+                // An open sticky note body occludes items underneath it, so ink draws on this note.
+                if (item.rect.contains(local)) return false
+            }
+        }
+        val sticky = matched ?: return false
+        if (polygonDraft != null) finishPolygonDraft()
+        dismissLoopLasso()
+        stickyDragItem = sticky
+        stickyDragPageIndex = pi
+        stickyDragWasPin = isPin
+        stickyDragDownViewport = downViewport
+        stickyDragOriginContent = content
+        stickyDragOffsetContent = Pt.ZERO
+        stickyDragExceededSlop = false
+        if (!isPin) {
+            if (hasSelection) clearSelection()
+            stickyDragLifted = true
+            repairRegion(page, sticky.paintBounds().outset(REPAIR_PAD))
+        } else {
+            stickyDragLifted = false
+        }
+        mode = PointerMode.STICKY_DRAG
+        requestRender()
+        return true
+    }
+
+    private fun clampStickyPageDelta(page: Page, sticky: StickyNoteItem, rawLocalDelta: Pt): Pt {
+        val cover = state.footprint(page)
+        val b = sticky.bounds()
+        if (cover.w <= b.w || cover.h <= b.h) return rawLocalDelta
+        val clampedLeft = (b.left + rawLocalDelta.x).coerceIn(cover.left, cover.right - b.w)
+        val clampedTop = (b.top + rawLocalDelta.y).coerceIn(cover.top, cover.bottom - b.h)
+        return Pt(clampedLeft - b.left, clampedTop - b.top)
+    }
+
+    private fun extendStickyControlGesture(content: Pt, viewportPt: Pt) {
+        val sticky = stickyDragItem ?: return
+        val page = state.document.pages.getOrNull(stickyDragPageIndex) ?: return
+        if (!stickyDragExceededSlop && viewportPt.distanceTo(stickyDragDownViewport) > TAP_SLOP) {
+            stickyDragExceededSlop = true
+            if (!sticky.locked && !stickyDragLifted) {
+                if (hasSelection) clearSelection()
+                stickyDragLifted = true
+                repairRegion(page, sticky.paintBounds().outset(REPAIR_PAD))
+            }
+        }
+        if (stickyDragExceededSlop && !sticky.locked) {
+            val rawContentDelta = content - stickyDragOriginContent
+            val localDelta = clampStickyPageDelta(page, sticky, state.vectorToPageSpace(rawContentDelta))
+            // Convert clamped page-local delta back to content-space offset for live overlay drawing.
+            val originContent = state.fromPageSpace(stickyDragPageIndex, Pt.ZERO)
+            val movedContent = state.fromPageSpace(stickyDragPageIndex, localDelta)
+            stickyDragOffsetContent = movedContent - originContent
+            requestRender()
+        }
+    }
+
+    private fun endStickyControlGesture(content: Pt) {
+        val sticky = stickyDragItem
+        val pi = stickyDragPageIndex
+        val wasPin = stickyDragWasPin
+        val exceeded = stickyDragExceededSlop
+        val wasLifted = stickyDragLifted
+        val page = state.document.pages.getOrNull(pi)
+
+        if (sticky != null && page != null && exceeded && !sticky.locked) {
+            val rawContentDelta = content - stickyDragOriginContent
+            val localDelta = clampStickyPageDelta(page, sticky, state.vectorToPageSpace(rawContentDelta))
+            stickyDragItem = null
+            stickyDragLifted = false
+            stickyDragOffsetContent = Pt.ZERO
+            stickyDragExceededSlop = false
+            mode = PointerMode.IDLE
+            if (abs(localDelta.x) > MOVE_EPS || abs(localDelta.y) > MOVE_EPS) {
+                sticky.translate(localDelta.x, localDelta.y)
+                history.push(MoveItems(listOf(sticky), localDelta.x, localDelta.y))
+                state.document.dirty = true
+                onContentChanged()
+            }
+            if (wasLifted) repairRegion(page, sticky.paintBounds().outset(REPAIR_PAD))
+            requestRender()
+            return
+        }
+
+        stickyDragItem = null
+        stickyDragLifted = false
+        stickyDragOffsetContent = Pt.ZERO
+        stickyDragExceededSlop = false
+        mode = PointerMode.IDLE
+
+        if (sticky != null && page != null) {
+            if (wasPin && !exceeded && sticky.stickyKind == com.xnotes.core.model.StickyKind.FOLDABLE) {
+                val oldBounds = sticky.paintBounds()
+                val cmd = SetStickyCollapsed(sticky, oldCollapsed = true, newCollapsed = false)
+                cmd.redo()
+                history.push(cmd)
+                state.document.dirty = true
+                animateStickyFold(pi, sticky, oldBounds, sticky.paintBounds())
+                onContentChanged()
+            } else if (wasLifted) {
+                repairRegion(page, sticky.paintBounds().outset(REPAIR_PAD))
+            }
+        }
+        requestRender()
+    }
+
+    private fun abandonStickyControlGesture() {
+        val sticky = stickyDragItem
+        val pi = stickyDragPageIndex
+        val wasLifted = stickyDragLifted
+        stickyDragItem = null
+        stickyDragLifted = false
+        stickyDragOffsetContent = Pt.ZERO
+        stickyDragExceededSlop = false
+        if (wasLifted && sticky != null) {
+            state.document.pages.getOrNull(pi)?.let { page ->
+                repairRegion(page, sticky.paintBounds().outset(REPAIR_PAD))
+            }
+        }
+    }
+
+    private fun expandedStickyBodyAt(pi: Int, local: Pt): StickyNoteItem? =
+        state.document.pages.getOrNull(pi)?.items?.lastOrNull {
+            it is StickyNoteItem && !it.locked && !it.collapsed && it.bodyRect().contains(local)
+        } as? StickyNoteItem
+
+    /** Handles taps on a sticky note's collapse (`−`) or edit (`T`) header buttons. */
+    private fun tapStickyHeaderButtonAt(pi: Int, local: Pt): Boolean {
+        val page = state.document.pages.getOrNull(pi) ?: return false
+        val reach = stickyReach()
+        val sticky = page.items.lastOrNull {
+            it is StickyNoteItem && !it.collapsed && (it.hitCollapseButton(local, reach) || (!it.locked && it.hitEditButton(local, reach)))
+        } as? StickyNoteItem ?: return false
+        if (sticky.hitCollapseButton(local, reach) && sticky.stickyKind == com.xnotes.core.model.StickyKind.FOLDABLE) {
+            val oldBounds = sticky.paintBounds()
+            val cmd = SetStickyCollapsed(sticky, oldCollapsed = false, newCollapsed = true)
+            cmd.redo()
+            history.push(cmd)
+            state.document.dirty = true
+            if (selection.any { it.item === sticky }) clearSelection()
+            animateStickyFold(pi, sticky, oldBounds, sticky.paintBounds())
+            onContentChanged()
+            requestRender()
+            return true
+        }
+        if (!sticky.locked && sticky.hitEditButton(local, reach)) {
+            onEditStickyNote?.invoke(pi, sticky)
+            return true
+        }
+        return false
+    }
+
+    /** Handles taps on a collapsed sticky note pin (expands it) or an expanded sticky note's header buttons. */
+    private fun tapStickyNoteAt(pi: Int, local: Pt): Boolean {
+        val page = state.document.pages.getOrNull(pi) ?: return false
+        val reach = stickyReach()
+        val hit = page.items.lastOrNull {
+            it is StickyNoteItem && (it.hitPin(local, reach) || it.hitCollapseButton(local, reach) || (!it.locked && it.hitEditButton(local, reach)))
+        } as? StickyNoteItem ?: return false
+        if (hit.hitPin(local, reach) && hit.stickyKind == com.xnotes.core.model.StickyKind.FOLDABLE) {
+            val oldBounds = hit.paintBounds()
+            val cmd = SetStickyCollapsed(hit, oldCollapsed = true, newCollapsed = false)
+            cmd.redo()
+            history.push(cmd)
+            state.document.dirty = true
+            animateStickyFold(pi, hit, oldBounds, hit.paintBounds())
+            onContentChanged()
+            requestRender()
+            return true
+        }
+        return tapStickyHeaderButtonAt(pi, local)
+    }
+
+    /** If [stroke] starts inside an expanded unlocked [StickyNoteItem] body, attach it to that note. */
+    private fun attachStrokeToSticky(stroke: Stroke, pi: Int): Boolean {
+        if (stroke.isEmpty || !stroke.tool.isStroke) return false
+        val startPt = Pt(stroke.xAt(0), stroke.yAt(0))
+        val host = expandedStickyBodyAt(pi, startPt) ?: return false
+        val page = state.document.pages.getOrNull(pi) ?: return false
+        host.strokes = host.strokes + stroke
+        host.bumpRevision()
+        pushStrokeEdit(AddStickyStroke(host, stroke))
+        state.document.dirty = true
+        if (!state.isLiftedItem(host)) repairRegion(page, host.paintBounds())
+        onContentChanged()
+        return true
+    }
+
+    /** Erases handwriting strokes attached inside expanded unlocked sticky notes on [page]. */
+    private fun eraseStickyStrokesOnPage(page: Page, cx: Double, cy: Double, radius: Double, area: Boolean): Rect? {
+        var dirty: Rect? = null
+        for (item in page.items) {
+            if (item !is StickyNoteItem || item.locked || item.collapsed || item.strokes.isEmpty()) continue
+            if (!item.bodyRect().outset(radius).contains(Pt(cx, cy))) continue
+            val current = item.strokes
+            var changed = false
+            val next = ArrayList<Stroke>(current.size)
+            for (st in current) {
+                val frags: List<Stroke>? = if (area) {
+                    st.erasedBy(cx, cy, radius)
+                } else {
+                    if (st.intersectsCircle(cx, cy, radius)) emptyList() else null
+                }
+                if (frags == null) {
+                    next.add(st)
+                    continue
+                }
+                if (!eraseStickySnapshots.containsKey(item)) eraseStickySnapshots[item] = current
+                next.addAll(frags)
+                changed = true
+            }
+            if (changed) {
+                item.strokes = next
+                item.bumpRevision()
+                val b = item.paintBounds()
+                dirty = dirty?.union(b) ?: b
+            }
+        }
+        return dirty
     }
 
     /** Select the topmost shape on page [pi] whose outline or fill is under page point [local], if any. */
@@ -3780,6 +4472,13 @@ class InteractionController(
         val content = state.viewportToContent(viewport)
         val pi = state.pageIndexAtContent(content) ?: return
         val local = state.toPageSpace(pi, content)
+        val stickyHit = state.document.pages[pi].items.lastOrNull {
+            it is StickyNoteItem && !it.locked && !it.collapsed && it.contains(local)
+        } as? StickyNoteItem
+        if (stickyHit != null) {
+            onEditStickyNote?.invoke(pi, stickyHit)
+            return
+        }
         val reach = OUTLINE_GRAB / state.zoom
         val shape = state.document.pages[pi].items.lastOrNull { !it.locked && labelTargetHit(it, local, reach) } as? Labelled ?: return
         if (shape in selectedBefore) return
@@ -4036,14 +4735,48 @@ class InteractionController(
 
     fun deleteSelection() {
         if (selection.isEmpty()) return
-        val removals = selection.map { state.document.pages[it.pageIndex] to it.item }
-        for ((page, item) in removals) page.items.remove(item)
-        history.push(EraseItems(removals))
+        // Item 18: Include every ConnectorItem on the same page glued to any deleted item
+        // (via start.target or end.target) inside the same EraseItems command so a single Undo
+        // restores both the deleted card/shape and its attached connectors with zero orphan wires.
+        val removals = ArrayList<Pair<Page, CanvasItem>>(selection.size)
+        val originalIndices = ArrayList<Int>(selection.size)
+        val extraDirtyRegions = HashMap<Int, Rect>()
+        for ((pageIndex, sels) in selection.groupBy { it.pageIndex }) {
+            val page = state.document.pages.getOrNull(pageIndex) ?: continue
+            val selectedIds = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CanvasItem, Boolean>())
+            for (s in sels) selectedIds.add(s.item)
+            // Walk page.items in existing Z-order and record each item's original index so Undo
+            // puts glued connectors back BEHIND both deleted and untouched cards!
+            page.items.forEachIndexed { idx, item ->
+                val isSelected = item in selectedIds
+                val isGluedConnector = !isSelected && item is ConnectorItem && run {
+                    val sTarget = item.start.target
+                    val eTarget = item.end.target
+                    (sTarget != null && sTarget in selectedIds) || (eTarget != null && eTarget in selectedIds)
+                }
+                if (isSelected || isGluedConnector) {
+                    removals.add(page to item)
+                    originalIndices.add(idx)
+                    if (isGluedConnector) {
+                        val b = item.paintBounds()
+                        extraDirtyRegions[pageIndex] = extraDirtyRegions[pageIndex]?.union(b) ?: b
+                    }
+                }
+            }
+        }
+        for ((page, item) in removals) {
+            val idx = page.items.indexOfFirst { it === item }
+            if (idx >= 0) page.items.removeAt(idx)
+        }
+        history.push(EraseItems(removals, originalIndices))
         state.document.dirty = true
-        // clearSelection repairs the vacated regions in place; the removed items were lifted
-        // (already out of the ink cache) so they simply stop being drawn. The background/PDF
-        // cache is left untouched — no full flush, no flicker.
+        // clearSelection repairs the selected items' vacated regions in place; then repairRegions
+        // also cleans up any non-selected attached connectors we removed so no ghost wires remain.
         clearSelection()
+        if (extraDirtyRegions.isNotEmpty()) {
+            repairRegions(extraDirtyRegions)
+            requestRender()
+        }
         onContentChanged()
         maybeSwitchBackAfterSelect()
     }
@@ -4231,7 +4964,11 @@ class InteractionController(
     /** Put copies of the selection on the shared item clipboard; a [cut]'s are spent by the paste that lands them. */
     private fun copyToClipboard(cut: Boolean) {
         if (selection.isEmpty()) return
-        ItemClipboard.clip = ItemClipboard.Clip(selection.map { it.item }.deepCopyAll(textMeasurer), state.document.dpi, state.document, cut)
+        val allPageItems = selection.map { it.pageIndex }.distinct().flatMap { pi ->
+            state.document.pages.getOrNull(pi)?.items.orEmpty()
+        }
+        val itemsWithConns = selection.map { it.item }.withInternalConnectors(allPageItems)
+        ItemClipboard.clip = ItemClipboard.Clip(itemsWithConns.deepCopyAll(textMeasurer), state.document.dpi, state.document, cut)
     }
 
     fun copySelection() {
@@ -4273,8 +5010,11 @@ class InteractionController(
     fun duplicateSelection() {
         if (selection.isEmpty()) return
         val pageIndex = selection.first().pageIndex
+        val allPageItems = selection.map { it.pageIndex }.distinct().flatMap { pi ->
+            state.document.pages.getOrNull(pi)?.items.orEmpty()
+        }
         // Offset slightly from the originals, leaving the clipboard as it was.
-        val clones = selection.map { it.item }.deepCopyAll(textMeasurer)
+        val clones = selection.map { it.item }.withInternalConnectors(allPageItems).deepCopyAll(textMeasurer)
         for (c in clones) c.translate(DUPLICATE_NUDGE, DUPLICATE_NUDGE)
         landClones(pageIndex, clones, moves = false)
         maybeSwitchBackAfterSelect()
@@ -4321,9 +5061,10 @@ class InteractionController(
         page.items.addAll(clones)
         history.push(AddItems(page, clones))
         state.document.dirty = true
-        // The clones are immediately selected (lifted) below; setSelection repairs their
-        // region in place, so no separate page rebuild is needed here.
-        setSelection(clones.map { Selected(pageIndex, it) })
+        // The clones are immediately selected (lifted) below; keep locked connectors (e.g. mind-map
+        // links carried along with copied cards) out of interactive selection so GlueFollow drives them.
+        val selectable = clones.filter { !it.locked }
+        setSelection((selectable.ifEmpty { clones }).map { Selected(pageIndex, it) })
         refreshSelectionMenu()
         onContentChanged()
     }
@@ -4753,6 +5494,7 @@ class InteractionController(
         dropTapeDraft()
         cancelDwell() // a second finger turns the gesture into a zoom; don't snap a shape mid-pinch
         dwellEligible = false
+        clearSnappedLiveState()
         bandRect = null
         lassoPoints.clear()
         if (mode == PointerMode.SHOT) clearScreenshot() // a second finger turns the drag into a zoom
@@ -4863,10 +5605,13 @@ class InteractionController(
     }
 
     private fun abortGesture() {
+        finishStickyFoldAnimImmediate()
+        dismissLoopLasso()
         cancelLongPress()
         cancelDwell()
         dwellEligible = false
         snappedSelectionPendingMenu = false
+        clearSnappedLiveState()
         strokeDismissedSelection = false
         panMayCommitText = false
         stopFling()
@@ -4906,6 +5651,7 @@ class InteractionController(
         if (mode == PointerMode.SHOT) { screenshotRect = null; onScreenshotMenu(null) }
         // A cancelled adjust puts the frozen capture back where it was.
         if (mode == PointerMode.SHOT_RESIZE || mode == PointerMode.SHOT_MOVE) abandonScreenshotAdjust()
+        if (mode == PointerMode.STICKY_DRAG) abandonStickyControlGesture()
         if (mode == PointerMode.PINCH && state.zoomingInProgress) {
             state.zoomingInProgress = false
             state.invalidateCachesForZoom()
@@ -4936,6 +5682,44 @@ class InteractionController(
                     r.translate(pr.left + moveOffset.x, pr.top + moveOffset.y)
                     state.applyPageTransform(r, state.document.pages[sel.pageIndex])
                     state.paintItem(sel.item, r)
+                }
+            }
+
+            if (stickyDragLifted) {
+                val dragged = stickyDragItem
+                val pr = state.pageRects.getOrNull(stickyDragPageIndex)
+                val page = state.document.pages.getOrNull(stickyDragPageIndex)
+                if (dragged != null && pr != null && page != null) {
+                    r.withSave {
+                        r.translate(pr.left + stickyDragOffsetContent.x, pr.top + stickyDragOffsetContent.y)
+                        state.applyPageTransform(r, page)
+                        dragged.paintWithElevation(r, elevated = true)
+                    }
+                }
+            }
+
+            stickyAnimItem?.let { animSticky ->
+                val pr = state.pageRects.getOrNull(stickyAnimPageIndex)
+                val page = state.document.pages.getOrNull(stickyAnimPageIndex)
+                val from = stickyAnimFrom
+                val to = stickyAnimTo
+                if (pr != null && page != null && from != null && to != null) {
+                    val t = stickyAnimProgress.coerceIn(0.0, 1.0)
+                    val curW = (from.w + (to.w - from.w) * t).coerceAtLeast(1.0)
+                    val curH = (from.h + (to.h - from.h) * t).coerceAtLeast(1.0)
+                    val curLeft = from.left + (to.left - from.left) * t
+                    val curTop = from.top + (to.top - from.top) * t
+                    val targetBounds = animSticky.paintBounds()
+                    val sx = (curW / targetBounds.w.coerceAtLeast(1.0)).coerceIn(0.15, 4.0)
+                    val sy = (curH / targetBounds.h.coerceAtLeast(1.0)).coerceIn(0.15, 4.0)
+                    r.withSave {
+                        r.translate(pr.left, pr.top)
+                        state.applyPageTransform(r, page)
+                        r.translate(curLeft, curTop)
+                        r.scale(sx, sy)
+                        r.translate(-targetBounds.left, -targetBounds.top)
+                        animSticky.paintWithElevation(r, elevated = false)
+                    }
                 }
             }
 
@@ -5041,12 +5825,14 @@ class InteractionController(
                         r.fillCircle(grip, side * 0.6, chrome)
                     }
                 }
-                val round = loneTextBox() != null
+                val isSnappedShape = (selection.singleOrNull()?.item as? ShapeItem)?.isShapeSnapped == true
+                val round = loneTextBox() != null || isSnappedShape
                 for (h in selectionResizeHandles()) {
                     val c = Pt(h.content.x + moveOffset.x, h.content.y + moveOffset.y)
                     if (round) {
-                        r.fillCircle(c, side * BOX_HANDLE_RADIUS + BOX_HANDLE_RING / state.zoom, state.palette.paper)
-                        r.fillCircle(c, side * BOX_HANDLE_RADIUS, chrome)
+                        val radius = if (isSnappedShape) side * 0.65 else side * BOX_HANDLE_RADIUS
+                        r.fillCircle(c, radius + BOX_HANDLE_RING / state.zoom, state.palette.paper)
+                        r.fillCircle(c, radius, chrome)
                     } else {
                         r.fillRect(Rect(c.x - side / 2, c.y - side / 2, side, side), chrome)
                     }
@@ -5437,6 +6223,7 @@ class InteractionController(
 
         /** Min capture size (content px, both axes) for the screenshot tool; below it a drag is a tap. */
         const val SHOT_MIN = 6.0
+        private const val STICKY_FOLD_ANIM_MS = 150.0
 
         /** Min drag (viewport px, either axis) for a text-box gesture to size a box rather than tap-create. */
         const val TEXT_DRAG_SLOP = 14.0
@@ -5466,6 +6253,9 @@ class InteractionController(
 
         /** Hold-to-snap: minimum samples before recognition is even attempted (mirrors the recognizer). */
         const val SHAPE_MIN_SAMPLES = 8
+
+        /** How long (ms) the smart floating Lasso icon stays visible after a freehand closed loop. */
+        const val LOOP_LASSO_TIMEOUT_MS = 2500L
 
         /** How thick a shape snapped from [stroke] is: the width it drew, on the width slider's steps. */
         fun snappedShapeWidth(stroke: Stroke): Double {

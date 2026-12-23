@@ -15,12 +15,14 @@ fun CanvasItem.deepCopy(measurer: TextMeasurer): CanvasItem = when (this) {
     // The shape is immutable, so the copy can share it; a copy starts covered.
     is TapeItem -> TapeItem(shape, rgba, pattern)
     is TextItem -> copy()
+    is StickyNoteItem -> copy()
     is ShapeItem ->
         ShapeItem(
             shape, start, end, strokeRgba, strokeWidth, fillRgba, neon, neonStrength, path,
             dashed, dashLength, dashGap, rotation, adj.copyOf(), n, headStart, headEnd,
         ).also {
             it.flip = flip
+            it.isShapeSnapped = isShapeSnapped
             it.label = label
             it.labelAt = labelAt
         }
@@ -38,6 +40,31 @@ fun CanvasItem.deepCopy(measurer: TextMeasurer): CanvasItem = when (this) {
     it.locked = locked
     it.sync = sync
     it.group = group
+}
+
+/**
+ * Expands [this] selection with any [ConnectorItem] from [allItems] whose BOTH ends are glued to
+ * items in [this] (including locked mind-map connectors), preserving [allItems]'s Z-order so
+ * copied/cut/duplicated connectors stay behind their cards and re-glue to the cloned cards.
+ */
+fun List<CanvasItem>.withInternalConnectors(allItems: List<CanvasItem>): List<CanvasItem> {
+    if (isEmpty()) return emptyList()
+    val selectedSet = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CanvasItem, Boolean>(size * 2))
+    for (item in this) selectedSet.add(item)
+    val out = ArrayList<CanvasItem>(size + 8)
+    val added = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<CanvasItem, Boolean>(size * 2))
+    for (item in allItems) {
+        val include = item in selectedSet || (
+            item is ConnectorItem &&
+                item.start.target != null && item.start.target in selectedSet &&
+                item.end.target != null && item.end.target in selectedSet
+            )
+        if (include && added.add(item)) out.add(item)
+    }
+    for (item in this) {
+        if (added.add(item)) out.add(item)
+    }
+    return out
 }
 
 /**

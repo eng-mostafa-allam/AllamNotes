@@ -62,6 +62,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -104,6 +105,7 @@ import com.xnotes.ui.Editor
 import com.xnotes.ui.Toolbar
 import com.xnotes.ui.ReadingIslands
 import com.xnotes.ui.ToolbarAround
+import com.xnotes.ui.SmartPageScrollbar
 import com.xnotes.ui.ZoomPill
 import com.xnotes.ui.icons.XnotesIcons
 import com.xnotes.ui.theme.LocalPalette
@@ -340,6 +342,8 @@ class EditorActivity : ComponentActivity() {
         if (level >= TRIM_MEMORY_UI_HIDDEN || level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL) {
             com.xnotes.platform.PdfiumDocument.trimAll()
             com.xnotes.platform.ImageDecoder.trim()
+            com.xnotes.platform.MathRendering.trim()
+            com.xnotes.platform.BuiltInStickers.trimPreviewCache()
         }
         // Hiding the UI is no reason to unload a tab; only memory running low is.
         if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE) {
@@ -411,6 +415,45 @@ private fun EditorScreen(
     var pendingSaveCopyUri by remember { mutableStateOf<String?>(null) }
     // A finished PDF render awaiting a SAF "Save as" destination (open-note / file / pages export).
     var pendingExportTemp by remember { mutableStateOf<java.io.File?>(null) }
+    // A generated Markdown (.md) file awaiting a SAF "Save Copy" destination (outside workspace).
+    var pendingSaveMdFile by remember { mutableStateOf<java.io.File?>(null) }
+    // Sources selected for Markdown (.md) export/merge (dialog open when non-null).
+    var mdExportLaunch by remember { mutableStateOf<com.xnotes.ui.MarkdownExportLaunch?>(null) }
+    // Launch payload for AI Summary / Mind Map options dialog (Stage 4).
+    var studyDialogLaunch by remember { mutableStateOf<com.xnotes.ui.StudyDialogLaunch?>(null) }
+    var mcqSetupLaunch by remember { mutableStateOf<McqSetupLaunch?>(null) }
+    var showMcqHub by remember { mutableStateOf(false) }
+    var mcqRunnerLaunch by remember { mutableStateOf<McqRunnerLaunch?>(null) }
+    var mcqReturnToHub by remember { mutableStateOf(false) }
+    var mcqRunnerQuestions by remember { mutableStateOf<List<com.xnotes.platform.McqQuestion>>(emptyList()) }
+    var marginSetupLaunch by remember { mutableStateOf<MarginSetupLaunch?>(null) }
+    var applyingVisualMargin by remember { mutableStateOf(false) }
+    // Item 29: Active Quick Ask AI floating sheet (bound to the pane that captured the region).
+    var quickAskSession by remember { mutableStateOf<Pair<Editor, com.xnotes.ui.QuickAskSessionState>?>(null) }
+    // Whether an AI Study Summary / Mind Map is currently being rendered & saved to an editable .pdf (XnotesPdf).
+    var savingStudyPdf by remember { mutableStateOf(false) }
+    // Item 21: Use rememberSaveable so hiding the running AI job dialog survives tablet rotation.
+    var hideAiJobDialog by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    // Item 3 & 26: Minimize completed AI Result dialog to a draggable floating pill instead of losing results.
+    var minimizeStudyResult by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    // Item 26: Persisted draggable pill edge/vertical fraction (auto-clamped on screen rotation) + quick cancel confirm.
+    var aiPillFracX by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(1f) }
+    var aiPillFracY by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(0.10f) }
+    var confirmCancelBgPill by remember { mutableStateOf(false) }
+    var lastBgCompletedNotifiedJobId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1L) }
+    // Item 27 (Option A1): Direct formatted Markdown (.md) reader state (survives rotation).
+    var openMarkdownUri by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var openMarkdownName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var mdReaderBusy by remember { mutableStateOf(false) }
+    // Item 2: Per-tab saved/inserted state keyed by jobId so StudyResultDialog stays open after saving one tab in BOTH mode.
+    var savedSummaryJobId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1L) }
+    var savedSummaryUri by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var savedSummaryName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var savedMindMapJobId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1L) }
+    var savedMindMapUri by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var savedMindMapName by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var insertedSummaryJobId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1L) }
+    var insertedMindMapJobId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(-1L) }
     // In-flight PDF render; drives the progress dialog, null hides it.
     var exportProgress by remember { mutableStateOf<ExportProgress?>(null) }
     // The running export's coroutine and its own cancel flag. Each export gets a fresh flag so a new
@@ -462,12 +505,40 @@ private fun EditorScreen(
             val mime = runCatching { resolver.getType(u) }.getOrNull()
             return mime in DOCX_TYPES || name?.substringAfterLast('.', "")?.lowercase() == "docx"
         }
-        when {
-            uris.isEmpty() -> Unit
-            uris.size == 1 -> editor.requestImport(stemOf(uris[0]), uris[0].toString(), docx = isDocx(uris[0]))
-            else -> editor.requestImports(uris.map { com.xnotes.ui.PendingImport(stemOf(it), it.toString(), docx = isDocx(it)) })
+        fun isMarkdown(u: android.net.Uri): Boolean {
+            val name = displayNameOf(resolver, u)
+            val mime = runCatching { resolver.getType(u) }.getOrNull()
+            val ext = name?.substringAfterLast('.', "")?.lowercase()
+            return mime in MARKDOWN_TYPES || ext in MARKDOWN_EXTENSIONS
         }
-        if (uris.isNotEmpty()) {
+        fun isPdf(u: android.net.Uri): Boolean {
+            val name = displayNameOf(resolver, u)
+            val mime = runCatching { resolver.getType(u) }.getOrNull()
+            return mime == "application/pdf" || name?.substringAfterLast('.', "")?.lowercase() == "pdf"
+        }
+        val accepted = uris.filter { isPdf(it) || isDocx(it) || isMarkdown(it) }
+        when {
+            accepted.isEmpty() -> {
+                if (uris.isNotEmpty()) editor.message = context.getString(R.string.err_import_unsupported)
+            }
+            accepted.size == 1 -> editor.requestImport(
+                stemOf(accepted[0]),
+                accepted[0].toString(),
+                markdown = isMarkdown(accepted[0]),
+                docx = isDocx(accepted[0]),
+            )
+            else -> editor.requestImports(
+                accepted.map {
+                    com.xnotes.ui.PendingImport(
+                        stemOf(it),
+                        it.toString(),
+                        markdown = isMarkdown(it),
+                        docx = isDocx(it),
+                    )
+                },
+            )
+        }
+        if (accepted.isNotEmpty()) {
             backstageView = com.xnotes.ui.BackstageView.HOME
             editor.tabs.showHome() // land on backstage to name the single pick, or to run the batch
         }
@@ -485,6 +556,25 @@ private fun EditorScreen(
                 editor.message = if (ok) context.getString(R.string.exported_pdf) else context.getString(R.string.err_export_pdf)
             }
             temp.delete() // discard the temp whether saved or the picker was dismissed
+        }
+    }
+
+    // Save a copy of an exported Markdown (.md) file anywhere outside the workspace via streaming copy.
+    val saveMarkdownLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/markdown"),
+    ) { uri ->
+        val src = pendingSaveMdFile; pendingSaveMdFile = null
+        if (src != null && uri != null) {
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                val ok = runCatching {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        java.io.FileInputStream(src).use { input -> input.copyTo(out, 64 * 1024) }
+                    } != null
+                }.getOrDefault(false)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    editor.message = if (ok) context.getString(R.string.md_result_saved) else context.getString(R.string.md_result_err_save)
+                }
+            }
         }
     }
 
@@ -795,6 +885,143 @@ private fun EditorScreen(
 
     val tabs = editor.tabs
 
+    fun startMcqGeneration(request: com.xnotes.platform.AiMcqGenerator.McqRequest) {
+        if (request.sources.isEmpty()) return
+        if (com.xnotes.platform.AiStudyJobManager.isRunning) {
+            editor.message = context.getString(R.string.md_job_already_running)
+            return
+        }
+        val appContext = context.applicationContext
+        val aiConfigs = editor.preferences.aiApiConfigs.toList()
+        val executionMode = editor.preferences.aiExecutionMode
+        hideAiJobDialog = editor.preferences.aiStartInBackground
+        minimizeStudyResult = false
+        confirmCancelBgPill = false
+        scope.launch {
+            editor.flushOpenIfMatching(request.sources.map { it.uri })
+            val started = launchDetachedMcqGenerationJob(
+                appContext = appContext,
+                request = request,
+                aiConfigs = aiConfigs,
+                executionMode = executionMode,
+                title = request.title,
+            )
+            if (!started) editor.message = context.getString(R.string.md_job_already_running)
+        }
+    }
+
+    fun resumeMcqJob(job: com.xnotes.platform.McqJob) {
+        val sources = com.xnotes.platform.AiMcqGenerator.deserializeSources(job.sourcesJson)
+        if (sources.isEmpty()) {
+            editor.message = context.getString(R.string.mcq_resume_sources_missing)
+            return
+        }
+        startMcqGeneration(
+            com.xnotes.platform.AiMcqGenerator.McqRequest(
+                jobId = job.jobId,
+                title = job.title,
+                subjectKey = job.subjectKey,
+                mode = job.mode,
+                sources = sources,
+                extractionMode = com.xnotes.platform.DocumentMarkdownExtractor.ExtractionMode.SMART_HYBRID,
+                language = job.language,
+            ),
+        )
+    }
+
+    fun startVisualMarginGeneration(request: com.xnotes.platform.AiVisualMarginGenerator.MarginRequest) {
+        if (com.xnotes.platform.AiStudyJobManager.isRunning) {
+            editor.message = context.getString(R.string.md_job_already_running)
+            return
+        }
+        val appContext = context.applicationContext
+        val aiConfigs = editor.preferences.aiApiConfigs.toList()
+        val executionMode = editor.preferences.aiExecutionMode
+        hideAiJobDialog = editor.preferences.aiStartInBackground
+        minimizeStudyResult = false
+        confirmCancelBgPill = false
+        val title = com.xnotes.core.util.DocumentKind.stripSuffix(request.source.name)
+        scope.launch {
+            editor.flushOpenIfMatching(listOf(request.source.uri))
+            val started = launchDetachedVisualMarginJob(
+                appContext = appContext,
+                request = request,
+                aiConfigs = aiConfigs,
+                executionMode = executionMode,
+                title = title,
+            )
+            if (!started) editor.message = context.getString(R.string.md_job_already_running)
+        }
+    }
+
+    fun resumeVisualMarginJob(job: com.xnotes.platform.AiMarginJob) {
+        val pageRange = if (job.startPage >= 1 && job.endPage >= job.startPage) {
+            com.xnotes.platform.DocumentMarkdownExtractor.PageRange(job.startPage, job.endPage)
+        } else {
+            null
+        }
+        startVisualMarginGeneration(
+            com.xnotes.platform.AiVisualMarginGenerator.MarginRequest(
+                jobId = job.jobId,
+                source = com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                    uri = job.docUri,
+                    name = job.docName,
+                ),
+                side = job.side,
+                marginFraction = job.marginFraction,
+                extractionMode = job.extractionMode,
+                pageRange = pageRange,
+                language = job.language,
+                stickyKind = job.stickyKind,
+                totalPagesHint = job.totalPages,
+            ),
+        )
+    }
+
+    fun findEditableOpenPaneForDoc(docUri: String): Editor? {
+        if (tabs.home) return null
+        val candidates = listOfNotNull(editor.active, editor, editor.secondary).distinct()
+        return candidates.firstOrNull { pane ->
+            if (!pane.noteOpen || pane.canvasOpen || pane.readOnly) return@firstOrNull false
+            val openUri = pane.currentOpenSourceSpec()?.uri ?: return@firstOrNull false
+            openUri == docUri || editor.isSameDocument(openUri, docUri)
+        }
+    }
+
+    fun applyVisualMarginToPane(
+        pane: Editor,
+        job: com.xnotes.platform.AiMarginJob,
+        dismissJobId: Long? = null,
+    ) {
+        if (applyingVisualMargin) return
+        applyingVisualMargin = true
+        scope.launch {
+            val summary = runCatching {
+                com.xnotes.platform.AiMarginApplier.applyJobToOpenEditor(
+                    context = context,
+                    editor = pane,
+                    job = job,
+                )
+            }.getOrNull()
+            applyingVisualMargin = false
+            marginSetupLaunch = null
+            if (dismissJobId != null) {
+                minimizeStudyResult = false
+                com.xnotes.platform.AiStudyJobManager.dismiss(dismissJobId)
+            }
+            editor.message = when {
+                summary == null -> context.getString(R.string.margin_apply_error)
+                summary.appliedPages > 0 && summary.skippedPages > 0 ->
+                    context.getString(R.string.margin_applied_with_skipped, summary.appliedPages, summary.skippedPages)
+                summary.appliedPages > 0 ->
+                    context.getString(R.string.margin_applied_success, summary.appliedPages)
+                summary.skippedPages > 0 ->
+                    context.getString(R.string.margin_all_skipped, summary.skippedPages)
+                else -> context.getString(R.string.margin_apply_error)
+            }
+        }
+    }
+
     /**
      * The kind of the stored document at [uriStr], read from its file name, falling back to a note
      * for anything unrecognizable. Every place that has to name a copy of that file goes through
@@ -805,24 +1032,40 @@ private fun EditorScreen(
             ?: com.xnotes.core.util.DocumentKind.NOTE
 
     /** Open a stored file in a tab; with tabs off it takes the place of what was open, asked about first.
-     *  Word (.docx) files automatically ensure a sibling `.pdf` copy (leaving the `.docx` untouched) and open that PDF. */
+     *  Word (.docx) files automatically ensure a sibling `.pdf` copy (leaving the `.docx` untouched) and open that PDF.
+     *  Markdown (.md) files open directly in the formatted read-only Markdown + LaTeX reader without creating duplicates. */
     fun openTreeFile(uriStr: String) {
-        if (kindOf(uriStr) == com.xnotes.core.util.DocumentKind.DOCX) {
+        val kind = kindOf(uriStr)
+        if (kind == com.xnotes.core.util.DocumentKind.MARKDOWN) {
+            val resolvedName = displayNameOf(resolver, Uri.parse(uriStr)) ?: "Notes.md"
+            openMarkdownUri = uriStr
+            openMarkdownName = resolvedName
+            editor.recordOpenedDocument(uriStr, resolvedName)
+            return
+        }
+        if (kind == com.xnotes.core.util.DocumentKind.DOCX) {
             scope.launch {
                 val pdfUri = editor.ensurePdfForDocx(uriStr) ?: return@launch
                 if (tabs.enabled) tabs.open(pdfUri) else guardedAll { tabs.openOnly(pdfUri) }
             }
             return
         }
+        openMarkdownUri = null
+        openMarkdownName = null
         if (tabs.enabled) tabs.open(uriStr) else guardedAll { tabs.openOnly(uriStr) }
     }
 
-    /** Open two picked files together as a split pair, focused on the first. */
+    /** Open two picked files together as a split pair, focused on the first. Supports same-file live sync. */
     fun openSplit(firstUri: String, secondUri: String) {
+        if (kindOf(firstUri) == com.xnotes.core.util.DocumentKind.MARKDOWN || kindOf(secondUri) == com.xnotes.core.util.DocumentKind.MARKDOWN) {
+            editor.message = context.getString(R.string.md_split_unsupported)
+            return
+        }
         if (kindOf(firstUri) == com.xnotes.core.util.DocumentKind.DOCX || kindOf(secondUri) == com.xnotes.core.util.DocumentKind.DOCX) {
             scope.launch {
                 val f = if (kindOf(firstUri) == com.xnotes.core.util.DocumentKind.DOCX) editor.ensurePdfForDocx(firstUri) ?: return@launch else firstUri
-                val s = if (kindOf(secondUri) == com.xnotes.core.util.DocumentKind.DOCX) editor.ensurePdfForDocx(secondUri) ?: return@launch else secondUri
+                val s = if (editor.isSameDocument(firstUri, secondUri)) f
+                else if (kindOf(secondUri) == com.xnotes.core.util.DocumentKind.DOCX) editor.ensurePdfForDocx(secondUri) ?: return@launch else secondUri
                 editor.splitRatio = 0.5f
                 if (tabs.enabled) tabs.openPair(f, s) else guardedAll { tabs.openPair(f, s, only = true) }
             }
@@ -830,6 +1073,24 @@ private fun EditorScreen(
         }
         editor.splitRatio = 0.5f
         if (tabs.enabled) tabs.openPair(firstUri, secondUri) else guardedAll { tabs.openPair(firstUri, secondUri, only = true) }
+    }
+
+    /** Open [uri] in the second pane alongside the current primary document (supports same-file sync and .docx). */
+    fun openInSecondPane(uri: String) {
+        if (kindOf(uri) == com.xnotes.core.util.DocumentKind.MARKDOWN) {
+            editor.message = context.getString(R.string.md_split_unsupported)
+            return
+        }
+        if (kindOf(uri) == com.xnotes.core.util.DocumentKind.DOCX) {
+            scope.launch {
+                val pdfUri = editor.ensurePdfForDocx(uri) ?: return@launch
+                editor.splitRatio = 0.5f
+                tabs.openInSecondPane(pdfUri)
+            }
+            return
+        }
+        editor.splitRatio = 0.5f
+        tabs.openInSecondPane(uri)
     }
 
     /** Closes the tabs [ids], asking about each that would lose edits, shown first so the user sees what is asked about. */
@@ -863,6 +1124,7 @@ private fun EditorScreen(
         stem: String,
         shareDir: Boolean,
         counting: String = "page",
+        flushUris: List<String> = emptyList(),
         render: (java.io.OutputStream, (Int, Int) -> Unit, () -> Boolean) -> Unit,
         onReady: (java.io.File) -> Unit,
     ) {
@@ -876,24 +1138,68 @@ private fun EditorScreen(
             // wait for it to fully unwind before we touch the shared temp dir — no overlapping saves.
             prevCancel?.set(true)
             prevJob?.join()
+            if (!cancel.get() && flushUris.isNotEmpty()) {
+                editor.flushOpenIfMatching(flushUris)
+            }
             val dir = java.io.File(context.cacheDir, if (shareDir) "share" else "export").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() } // keep only the file this export produces
             val temp = java.io.File(dir, "$stem.pdf")
-            val ok = runCatching {
+            val err = runCatching {
                 java.io.FileOutputStream(temp).use { fo ->
                     // Abort the (otherwise uninterruptible) PdfBox save the moment Cancel is tapped.
                     val o = com.xnotes.platform.CancellableOutputStream(fo) { cancel.get() }
                     render(o, { done, total -> if (!cancel.get()) exportProgress = ExportProgress(done, total, counting) }, { cancel.get() })
                 }
-            }.isSuccess
+            }.exceptionOrNull()
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                 if (exportCancel === cancel) exportProgress = null // only the latest export owns the dialog
                 when {
                     cancel.get() -> temp.delete()
-                    ok -> onReady(temp)
-                    else -> { temp.delete(); if (exportCancel === cancel) editor.message = context.getString(R.string.err_export_pdf) }
+                    err == null -> onReady(temp)
+                    err is com.xnotes.platform.EmptyCanvasPdfException -> {
+                        temp.delete()
+                        if (exportCancel === cancel) editor.message = context.getString(R.string.canvas_export_pdf_empty)
+                    }
+                    else -> {
+                        temp.delete()
+                        if (exportCancel === cancel) editor.message = context.getString(R.string.err_export_pdf)
+                    }
                 }
             }
+        }
+    }
+
+    fun exportOpenPaneToPdf(from: Editor) {
+        if (from.canvasOpen) {
+            if (!com.xnotes.platform.CanvasPdfExporter.hasExportableContent(from.infinite.document)) {
+                from.say(context.getString(R.string.canvas_export_pdf_empty))
+                return
+            }
+            runPdfExport(
+                from.title,
+                shareDir = false,
+                counting = "item",
+                render = { o, prog, cancel -> from.exportPdf(o, prog, cancel, includeAnnotations = true) },
+                onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${from.title}.pdf") },
+            )
+            return
+        }
+        if (from.hasPdf) {
+            askPdfAnnotations(context.getString(R.string.export_pdf)) { includeAnnotations ->
+                runPdfExport(
+                    from.title,
+                    shareDir = false,
+                    render = { o, prog, cancel -> from.exportPdf(o, prog, cancel, includeAnnotations) },
+                    onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${from.title}.pdf") },
+                )
+            }
+        } else {
+            runPdfExport(
+                from.title,
+                shareDir = false,
+                render = { o, prog, cancel -> from.exportPdf(o, prog, cancel, includeAnnotations = true) },
+                onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${from.title}.pdf") },
+            )
         }
     }
 
@@ -905,6 +1211,148 @@ private fun EditorScreen(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(Intent.createChooser(send, context.getString(R.string.share_named, stem)))
+    }
+
+    fun shareMarkdownFile(file: java.io.File, stem: String) {
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val shared = runCatching { com.xnotes.platform.ShareFiles.markdown(context, file, stem) }.getOrNull()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                if (shared == null || runCatching { launchShare(shared, stem, "text/markdown") }.isFailure) {
+                    editor.message = context.getString(R.string.md_result_err_share)
+                }
+            }
+        }
+    }
+
+    fun shareMcqPdf(title: String, subject: String?, questions: List<com.xnotes.platform.McqQuestion>) {
+        if (questions.isEmpty()) return
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val tmp = runCatching { java.io.File.createTempFile("mcq_export_", ".pdf", context.cacheDir) }.getOrNull()
+            val shared = try {
+                if (tmp == null) null
+                else {
+                    com.xnotes.platform.McqPdfExporter.exportToPdfFile(title, subject, questions, tmp)
+                    com.xnotes.platform.ShareFiles.pdf(context, tmp, title)
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                tmp?.delete()
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                if (shared == null || runCatching { launchShare(shared, title, "application/pdf") }.isFailure) {
+                    editor.message = context.getString(R.string.mcq_pdf_err_share)
+                }
+            }
+        }
+    }
+
+    fun saveMcqPdfToWorkspace(title: String, subject: String?, questions: List<com.xnotes.platform.McqQuestion>) {
+        if (questions.isEmpty()) return
+        scope.launch {
+            val saved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val tmp = runCatching { java.io.File.createTempFile("mcq_save_", ".pdf", context.cacheDir) }.getOrNull()
+                    ?: return@withContext null
+                try {
+                    com.xnotes.platform.McqPdfExporter.exportToPdfFile(title, subject, questions, tmp)
+                    editor.saveRawPdfToCurrentFolder(title, tmp)
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    tmp.delete()
+                }
+            }
+            editor.message = if (saved != null) {
+                context.getString(R.string.mcq_pdf_saved, saved.second)
+            } else {
+                context.getString(R.string.mcq_pdf_err_save)
+            }
+        }
+    }
+
+    fun startMarkdownExtraction(
+        sources: List<com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec>,
+        mode: com.xnotes.platform.DocumentMarkdownExtractor.ExtractionMode,
+        pageRange: com.xnotes.platform.DocumentMarkdownExtractor.PageRange? = null,
+    ) {
+        if (sources.isEmpty()) return
+        if (com.xnotes.platform.AiStudyJobManager.isRunning) {
+            editor.message = context.getString(R.string.md_job_already_running)
+            return
+        }
+        val title = if (sources.size == 1) {
+            com.xnotes.core.util.DocumentKind.stripSuffix(sources[0].name)
+        } else {
+            context.getString(R.string.md_merge_title, sources.size)
+        }
+        val appContext = context.applicationContext
+        val configs = editor.preferences.aiApiConfigs.toList()
+        val initialPhase = context.getString(R.string.preparing)
+        val alreadyRunningMsg = context.getString(R.string.md_job_already_running)
+        hideAiJobDialog = editor.preferences.aiStartInBackground
+        minimizeStudyResult = false
+        confirmCancelBgPill = false
+        // Item 15 (2 GB RAM): Flush dirty open docs BEFORE starting AiStudyJobManager so the
+        // long-lived applicationScope lambda captures ZERO references to Editor or Activity!
+        scope.launch {
+            editor.flushOpenIfMatching(sources.map { it.uri })
+            val started = launchDetachedMarkdownExtractionJob(
+                appContext = appContext,
+                sources = sources,
+                mode = mode,
+                pageRange = pageRange,
+                aiConfigs = configs,
+                title = title,
+                initialPhase = initialPhase,
+            )
+            if (!started) {
+                editor.message = alreadyRunningMsg
+            }
+        }
+    }
+
+    fun startStudyGeneration(request: com.xnotes.platform.AiStudyGenerator.StudyRequest) {
+        if (request.sources.isEmpty() && request.preExtractedReport == null) return
+        // Item 8: Remember the user's chosen StudyOutputKind across sessions.
+        if (editor.preferences.lastStudyOutputKind != request.outputKind.id) {
+            editor.applyHomePreferences(editor.preferences.copy(lastStudyOutputKind = request.outputKind.id))
+        }
+        if (com.xnotes.platform.AiStudyJobManager.isRunning) {
+            editor.message = context.getString(R.string.md_job_already_running)
+            return
+        }
+        val title = when {
+            request.sources.size == 1 -> com.xnotes.core.util.DocumentKind.stripSuffix(request.sources[0].name)
+            request.preExtractedReport != null -> request.preExtractedReport.title
+            else -> context.getString(R.string.study_options_multi_title, request.sources.size)
+        }
+        val appContext = context.applicationContext
+        val prefsNow = editor.preferences
+        val aiConfigs = prefsNow.aiApiConfigs.toList()
+        val execMode = prefsNow.aiExecutionMode
+        val initialPhase = context.getString(R.string.preparing)
+        val alreadyRunningMsg = context.getString(R.string.md_job_already_running)
+        hideAiJobDialog = editor.preferences.aiStartInBackground
+        minimizeStudyResult = false
+        confirmCancelBgPill = false
+        // Item 15 (2 GB RAM): Flush dirty open docs BEFORE starting AiStudyJobManager so the
+        // long-lived applicationScope lambda captures ZERO references to Editor or Activity!
+        scope.launch {
+            if (request.preExtractedReport == null) {
+                editor.flushOpenIfMatching(request.sources.map { it.uri })
+            }
+            val started = launchDetachedStudyGenerationJob(
+                appContext = appContext,
+                request = request,
+                aiConfigs = aiConfigs,
+                executionMode = execMode,
+                title = title,
+                initialPhase = initialPhase,
+            )
+            if (!started) {
+                editor.message = alreadyRunningMsg
+            }
+        }
     }
 
     /**
@@ -966,20 +1414,33 @@ private fun EditorScreen(
         }
         if (asPdf) {
             // Render with progress, then share the finished PDF (writes into cache/share for FileProvider).
-            runPdfExport(stem, shareDir = true, counting = countingOf(uriStr),
+            runPdfExport(stem, shareDir = true, counting = countingOf(uriStr), flushUris = listOf(uriStr),
                 render = { o, prog, cancel -> editor.exportFileToPdf(uriStr, o, prog, cancel, includeAnnotations) },
                 onReady = { temp -> runCatching { launchShare(temp, stem, "application/pdf") }.onFailure { editor.message = context.getString(R.string.err_share_note) } })
         } else {
-            // Sharing the bundle itself is just a fast byte copy — no render, no dialog needed. It
-            // keeps the source's own extension, so a canvas is shared as a canvas.
-            runCatching {
-                val dir = java.io.File(context.cacheDir, "share").apply { mkdirs() }
-                dir.listFiles()?.forEach { it.delete() } // keep only the file we're about to share
-                val kind = kindOf(uriStr)
-                val file = java.io.File(dir, "$stem${kind.suffix}")
-                java.io.FileOutputStream(file).use { o -> editor.copyFileTo(uriStr, o) }
-                launchShare(file, stem, if (kind == com.xnotes.core.util.DocumentKind.DOCX) DOCX_MIME else "application/octet-stream")
-            }.onFailure { editor.message = context.getString(R.string.err_share_note) }
+            // Sharing the bundle itself is just a fast byte copy — flush any open edits first.
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                editor.flushOpenIfMatching(listOf(uriStr))
+                val file = runCatching {
+                    val dir = java.io.File(context.cacheDir, "share").apply { mkdirs() }
+                    dir.listFiles()?.forEach { it.delete() } // keep only the file we're about to share
+                    val kind = kindOf(uriStr)
+                    java.io.File(dir, "$stem${kind.suffix}").also { f ->
+                        java.io.FileOutputStream(f).use { o -> editor.copyFileTo(uriStr, o) }
+                    }
+                }.getOrNull()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    val kind = kindOf(uriStr)
+                    val shareMime = when (kind) {
+                        com.xnotes.core.util.DocumentKind.DOCX -> DOCX_MIME
+                        com.xnotes.core.util.DocumentKind.MARKDOWN -> "text/markdown"
+                        else -> "application/octet-stream"
+                    }
+                    if (file == null || runCatching { launchShare(file, stem, shareMime) }.isFailure) {
+                        editor.message = context.getString(R.string.err_share_note)
+                    }
+                }
+            }
         }
     }
 
@@ -1079,14 +1540,7 @@ private fun EditorScreen(
             open = { backstageView = com.xnotes.ui.BackstageView.HOME; goHome() },
             save = { saveOrPrompt() },
             saveAs = { launchSaveAs(editor.active) },
-            exportPdf = {
-                val from = editor.active
-                askPdfAnnotations(context.getString(R.string.export_pdf)) { includeAnnotations ->
-                    runPdfExport(from.title, shareDir = false,
-                        render = { o, prog, cancel -> from.exportPdf(o, prog, cancel, includeAnnotations) },
-                        onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${from.title}.pdf") })
-                }
-            },
+            exportPdf = { exportOpenPaneToPdf(editor.active) },
             preferences = { backstageView = com.xnotes.ui.BackstageView.PREFERENCES; goHome() },
             fullscreen = onToggleFullscreen,
         )
@@ -1153,7 +1607,9 @@ private fun EditorScreen(
                 onImportCodeTheme = importCodeTheme,
                 onImportFont = importFont,
                 onBackup = backup,
-                onImportPdf = { importPdfLauncher.launch(arrayOf("application/pdf", DOCX_MIME)) },
+                onImportPdf = {
+                    importPdfLauncher.launch(arrayOf("application/pdf", DOCX_MIME, "text/markdown", "text/x-markdown", "text/plain"))
+                },
                 onOpenFile = { uri -> openTreeFile(uri) },
                 onPickRoot = { pickRootLauncher.launch(null) },
                 // A PDF can be shared with or without annotations; a note/canvas first chooses format.
@@ -1169,13 +1625,17 @@ private fun EditorScreen(
                 },
                 onSaveCopyFile = { uri -> pendingSaveCopyUri = uri; saveCopyLauncher.launch("${stemOf(uri)}${kindOf(uri).suffix}") },
                 onExportFilePdf = { uri ->
-                    if (kindOf(uri) == com.xnotes.core.util.DocumentKind.DOCX) {
-                        runPdfExport(stemOf(uri), shareDir = false, counting = countingOf(uri),
-                            render = { o, prog, cancel -> editor.exportFileToPdf(uri, o, prog, cancel, includeAnnotations = false) },
+                    val k = kindOf(uri)
+                    if (k == com.xnotes.core.util.DocumentKind.DOCX ||
+                        k == com.xnotes.core.util.DocumentKind.MARKDOWN ||
+                        k == com.xnotes.core.util.DocumentKind.CANVAS
+                    ) {
+                        runPdfExport(stemOf(uri), shareDir = false, counting = countingOf(uri), flushUris = listOf(uri),
+                            render = { o, prog, cancel -> editor.exportFileToPdf(uri, o, prog, cancel, includeAnnotations = true) },
                             onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${stemOf(uri)}.pdf") })
                     } else {
                         askPdfAnnotations(context.getString(R.string.export_pdf)) { includeAnnotations ->
-                            runPdfExport(stemOf(uri), shareDir = false, counting = countingOf(uri),
+                            runPdfExport(stemOf(uri), shareDir = false, counting = countingOf(uri), flushUris = listOf(uri),
                                 render = { o, prog, cancel -> editor.exportFileToPdf(uri, o, prog, cancel, includeAnnotations) },
                                 onReady = { temp -> pendingExportTemp = temp; savePdfLauncher.launch("${stemOf(uri)}.pdf") })
                         }
@@ -1184,19 +1644,39 @@ private fun EditorScreen(
                 onOpenSplit = { first, second -> guardedAll { openSplit(first, second) } },
                 onShareFiles = { uris -> shareFiles(uris) },
                 onOpenBeside = { uri ->
-                    val first = tabs.strip.current?.let { tabs[it]?.uri }
-                    when {
-                        first == null || editor.isSameDocument(first, uri) -> null
-                        tabs.enabled -> { { tabs.openBeside(uri) } }
-                        else -> { { openSplit(first, uri) } }
+                    if (kindOf(uri) == com.xnotes.core.util.DocumentKind.MARKDOWN) {
+                        null
+                    } else {
+                        val first = tabs.strip.current?.let { tabs[it]?.uri }
+                        when {
+                            first == null -> null
+                            editor.isSameDocument(first, uri) -> { { openSplit(first, uri) } }
+                            tabs.enabled -> { { tabs.openBeside(uri) } }
+                            else -> { { openSplit(first, uri) } }
+                        }
                     }
                 },
                 onExportPdfs = { picked, name, onStarted ->
-                    askPdfAnnotations(context.getString(R.string.export_pdf)) { includeAnnotations ->
-                        pendingPdfs = PendingPdfs(picked, onStarted, includeAnnotations)
-                        val lone = com.xnotes.ui.lonePdf(picked)
-                        if (lone != null) exportPdfLauncher.launch("${com.xnotes.core.util.DocumentKind.stripSuffix(lone.name)}.pdf")
-                        else exportZipLauncher.launch("$name.zip")
+                    val lone = com.xnotes.ui.lonePdf(picked)
+                    if (lone != null && com.xnotes.core.util.DocumentKind.ofName(lone.name) == com.xnotes.core.util.DocumentKind.CANVAS) {
+                        onStarted()
+                        runPdfExport(
+                            com.xnotes.core.util.DocumentKind.stripSuffix(lone.name),
+                            shareDir = false,
+                            counting = "item",
+                            flushUris = listOf(lone.documentUri),
+                            render = { o, prog, cancel -> editor.exportFileToPdf(lone.documentUri, o, prog, cancel, includeAnnotations = true) },
+                            onReady = { temp ->
+                                pendingExportTemp = temp
+                                savePdfLauncher.launch("${com.xnotes.core.util.DocumentKind.stripSuffix(lone.name)}.pdf")
+                            },
+                        )
+                    } else {
+                        askPdfAnnotations(context.getString(R.string.export_pdf)) { includeAnnotations ->
+                            pendingPdfs = PendingPdfs(picked, onStarted, includeAnnotations)
+                            if (lone != null) exportPdfLauncher.launch("${com.xnotes.core.util.DocumentKind.stripSuffix(lone.name)}.pdf")
+                            else exportZipLauncher.launch("$name.zip")
+                        }
                     }
                 },
                 onImportTemplate = { importTemplateLauncher.launch(arrayOf("*/*")) },
@@ -1204,6 +1684,40 @@ private fun EditorScreen(
                     pendingTemplateKind = kind
                     templateFromImageLauncher.launch(arrayOf("image/*"))
                 },
+                onExportMarkdown = { entries ->
+                    val specs = entries.filterNot { it.isDir }.map {
+                        com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                            uri = it.documentUri,
+                            name = it.name,
+                            size = it.size,
+                            modified = it.modified,
+                            parentDocId = it.parentDocId.ifBlank { null },
+                        )
+                    }
+                    if (specs.isNotEmpty()) mdExportLaunch = com.xnotes.ui.MarkdownExportLaunch(specs)
+                },
+                onAiStudy = { entries ->
+                    val specs = entries.filterNot { it.isDir }.map {
+                        com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                            uri = it.documentUri,
+                            name = it.name,
+                            size = it.size,
+                            modified = it.modified,
+                            parentDocId = it.parentDocId.ifBlank { null },
+                        )
+                    }
+                    if (specs.isNotEmpty()) studyDialogLaunch = com.xnotes.ui.StudyDialogLaunch(specs)
+                },
+                onMcqExam = { entries, subjectKey ->
+                    val specs = entries.filterNot { it.isDir }.map {
+                        com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                            uri = it.documentUri, name = it.name, size = it.size, modified = it.modified,
+                            parentDocId = it.parentDocId.ifBlank { null },
+                        )
+                    }
+                    if (specs.isNotEmpty()) mcqSetupLaunch = McqSetupLaunch(specs, subjectKey)
+                },
+                onOpenMcqHub = { showMcqHub = true },
             )
 
             // TOP LAYER: the open panes (toolbar + canvas each), pushed over backstage. Back acts on
@@ -1211,12 +1725,15 @@ private fun EditorScreen(
             // a note is open.
             val focused = editor.active
             if (focused.noteOpen && !tabs.home) {
-                // While a text box is open, Back commits-or-dismisses it (and hides the keyboard).
-                BackHandler(enabled = focused.editingField != null) { focused.commitText() }
+                val canvasEditing = focused.canvasOpen && focused.infinite.editingField != null
+                // While a text box or canvas label is open, Back commits-or-dismisses it (and hides the keyboard).
+                BackHandler(enabled = focused.editingField != null || canvasEditing) {
+                    if (canvasEditing) focused.infinite.commitText() else focused.commitText()
+                }
                 // A live flow caret session ends first (flushing its typing burst).
                 BackHandler(enabled = focused.flowEditingActive) { focused.flowText.endSession() }
                 // Otherwise Back goes Home, setting every tab aside; with tabs off it closes that pane, asking about unsaved edits.
-                BackHandler(enabled = focused.editingField == null && !focused.flowEditingActive) {
+                BackHandler(enabled = focused.editingField == null && !canvasEditing && !focused.flowEditingActive) {
                     if (tabs.enabled) tabs.showHome() else guarded(focused) { tabs.tabIn(focused)?.let { tabs.close(listOf(it.id)) } }
                 }
             }
@@ -1228,10 +1745,27 @@ private fun EditorScreen(
                     backstageView = com.xnotes.ui.BackstageView.HOME
                     goHome()
                 },
-                // The pane's ✕ takes its tab out of the split; with tabs off it closes it, as before.
+                // The pane's ✕ takes its tab out of the split; for same-file sync it cleanly detaches the mirror.
                 onClosePane = { pane ->
-                    if (tabs.enabled) tabs.separatePane(pane)
-                    else guarded(pane) { tabs.tabIn(pane)?.let { tabs.close(listOf(it.id)) } }
+                    if (editor.isSameFileSplit) {
+                        editor.detachSameFileMirror(keepSecondaryViewport = pane.pane == com.xnotes.ui.Pane.PRIMARY)
+                    } else if (tabs.enabled) {
+                        tabs.separatePane(pane)
+                    } else {
+                        guarded(pane) { tabs.tabIn(pane)?.let { tabs.close(listOf(it.id)) } }
+                    }
+                },
+                onOpenSameFileSplit = { tabs.openSameFileSplit() },
+                onOpenSecondFile = { uri -> openInSecondPane(uri) },
+                onSwapSplitPanes = { editor.swapSplitPanes() },
+                onCloseSecondPane = {
+                    val sec = editor.secondary
+                    if (editor.isSameFileSplit) {
+                        editor.detachSameFileMirror(keepSecondaryViewport = false)
+                    } else if (sec != null) {
+                        if (tabs.enabled) tabs.separatePane(sec)
+                        else guarded(sec) { tabs.tabIn(sec)?.let { tabs.close(listOf(it.id)) } }
+                    }
                 },
                 onInsertImage = { pane, at ->
                     pendingInsert = PendingInsert(pane, at)
@@ -1303,6 +1837,64 @@ private fun EditorScreen(
                     pendingPdfInsert = PendingPdfInsert(pane, after)
                     insertPdfLauncher.launch(arrayOf("application/pdf"))
                 },
+                onExportMarkdown = { pane ->
+                    val spec = pane.currentOpenSourceSpec()
+                    if (spec == null) {
+                        pane.say(context.getString(R.string.md_err_no_open_file))
+                    } else {
+                        val pageInfo = pane.currentOpenPageInfo()
+                        mdExportLaunch = com.xnotes.ui.MarkdownExportLaunch(
+                            sources = listOf(spec),
+                            currentPage1Based = pageInfo?.first,
+                            totalPages = pageInfo?.second,
+                        )
+                    }
+                },
+                onExportPdf = { pane -> exportOpenPaneToPdf(pane) },
+                onAiStudy = { pane ->
+                    val spec = pane.currentOpenSourceSpec()
+                    if (spec == null) {
+                        pane.say(context.getString(R.string.md_err_no_open_file))
+                    } else {
+                        val pageInfo = pane.currentOpenPageInfo()
+                        studyDialogLaunch = com.xnotes.ui.StudyDialogLaunch(
+                            sources = listOf(spec),
+                            currentPage1Based = pageInfo?.first,
+                            totalPages = pageInfo?.second,
+                        )
+                    }
+                },
+                onMcqExam = { pane ->
+                    val spec = pane.currentOpenSourceSpec()
+                    if (spec == null) {
+                        pane.say(context.getString(R.string.md_err_no_open_file))
+                    } else {
+                        val pageInfo = pane.currentOpenPageInfo()
+                        mcqSetupLaunch = McqSetupLaunch(
+                            sources = listOf(spec),
+                            subjectKey = spec.parentDocId ?: com.xnotes.core.util.DocumentKind.stripSuffix(spec.name),
+                            currentPage1Based = pageInfo?.first,
+                            totalPages = pageInfo?.second,
+                        )
+                    }
+                },
+                onAiVisualMargin = { pane ->
+                    val spec = pane.currentOpenSourceSpec()
+                    if (spec == null || pane.canvasOpen || pane.readOnly) {
+                        pane.say(context.getString(R.string.margin_err_no_open_paged_file))
+                    } else {
+                        val pageInfo = pane.currentOpenPageInfo()
+                        marginSetupLaunch = MarginSetupLaunch(
+                            source = spec,
+                            currentPage1Based = pageInfo?.first,
+                            totalPages = pageInfo?.second,
+                        )
+                    }
+                },
+                onQuickAskAi = { pane, capture ->
+                    val insertableCapture = capture.copy(canInsertNote = capture.canInsertNote && !pane.readOnly)
+                    quickAskSession = pane to com.xnotes.ui.QuickAskSessionState(insertableCapture)
+                },
             )
             if (!tabs.home && (editor.noteOpen || editor.secondary?.noteOpen == true)) {
                 val keepAwake = remember(editor.prefsVersion) { editor.preferences.keepScreenOn }
@@ -1328,6 +1920,117 @@ private fun EditorScreen(
                             onImportCodeTheme = importCodeTheme,
                             onImportFont = importFont,
                             onBackup = backup,
+                        )
+                    }
+                }
+            }
+            val mdReaderUri = openMarkdownUri
+            if (mdReaderUri != null) {
+                val mdTarget = com.xnotes.ui.MarkdownReaderTarget(
+                    uri = mdReaderUri,
+                    name = openMarkdownName ?: displayNameOf(resolver, Uri.parse(mdReaderUri)) ?: "Notes.md",
+                )
+                com.xnotes.ui.MarkdownReaderScreen(
+                    editor = editor,
+                    target = mdTarget,
+                    busyAction = mdReaderBusy,
+                    onClose = {
+                        openMarkdownUri = null
+                        openMarkdownName = null
+                    },
+                    onConvertToXnote = { uri ->
+                        if (!mdReaderBusy) {
+                            mdReaderBusy = true
+                            scope.launch {
+                                val created = editor.convertMarkdownFileToNote(uri)
+                                mdReaderBusy = false
+                                if (created != null) {
+                                    val (noteUri, noteName) = created
+                                    editor.message = context.getString(R.string.md_viewer_converted_xnote, noteName)
+                                    openMarkdownUri = null
+                                    openMarkdownName = null
+                                    openTreeFile(noteUri)
+                                } else {
+                                    editor.message = context.getString(R.string.md_viewer_err_convert)
+                                }
+                            }
+                        }
+                    },
+                    onSaveAsPdf = { stem, markdown ->
+                        if (!mdReaderBusy) {
+                            mdReaderBusy = true
+                            scope.launch {
+                                val saved = runCatching {
+                                    val parentId = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        editor.parentFolderDocIdFor(mdReaderUri)
+                                    }
+                                    val doc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                                        editor.buildSummaryDocument(markdown)
+                                    }
+                                    editor.saveStudyDocumentAsPdf(stem, doc, targetParentDocId = parentId)
+                                }.getOrNull()
+                                mdReaderBusy = false
+                                editor.message = if (saved != null) {
+                                    context.getString(R.string.study_saved_pdf, saved.second)
+                                } else {
+                                    context.getString(R.string.study_err_save_pdf)
+                                }
+                            }
+                        }
+                    },
+                    onAiStudy = { uri, name ->
+                        scope.launch {
+                            val parentId = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                editor.parentFolderDocIdFor(uri)
+                            }
+                            studyDialogLaunch = com.xnotes.ui.StudyDialogLaunch(
+                                sources = listOf(
+                                    com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec(
+                                        uri = uri,
+                                        name = name,
+                                        parentDocId = parentId,
+                                    ),
+                                ),
+                            )
+                        }
+                    },
+                    onShare = { uri -> shareFile(uri, asPdf = false) },
+                )
+            }
+            val bgAiJob = com.xnotes.platform.AiStudyJobManager.state.collectAsState().value
+            val showRunningPill = bgAiJob is com.xnotes.platform.AiStudyJobManager.AiJobState.Running && hideAiJobDialog
+            val showReadyPill = bgAiJob is com.xnotes.platform.AiStudyJobManager.AiJobState.Completed &&
+                (bgAiJob.payload is com.xnotes.platform.AiStudyGenerator.StudyResult ||
+                    bgAiJob.payload is com.xnotes.platform.DocumentMarkdownExtractor.ExtractionReport ||
+                    bgAiJob.payload is com.xnotes.platform.McqJob ||
+                    bgAiJob.payload is com.xnotes.platform.AiVisualMarginGenerator.MarginGenerationResult) &&
+                minimizeStudyResult
+            if (showRunningPill || showReadyPill) {
+                com.xnotes.ui.DraggableAiPillHost(
+                    savedFracX = aiPillFracX,
+                    savedFracY = aiPillFracY,
+                    onPositionChange = { fx, fy -> aiPillFracX = fx; aiPillFracY = fy },
+                ) { isTapAllowed ->
+                    if (showRunningPill) {
+                        com.xnotes.ui.AiStudyBackgroundPill(
+                            state = bgAiJob as com.xnotes.platform.AiStudyJobManager.AiJobState.Running,
+                            onClick = { if (isTapAllowed()) hideAiJobDialog = false },
+                            onRequestCancel = { if (isTapAllowed()) confirmCancelBgPill = true },
+                        )
+                    } else if (showReadyPill) {
+                        val completed = bgAiJob as com.xnotes.platform.AiStudyJobManager.AiJobState.Completed
+                        val readyTitle = when (completed.payload) {
+                            is com.xnotes.platform.DocumentMarkdownExtractor.ExtractionReport ->
+                                stringResource(R.string.md_result_title)
+                            is com.xnotes.platform.McqJob ->
+                                stringResource(R.string.mcq_result_ready_pill)
+                            is com.xnotes.platform.AiVisualMarginGenerator.MarginGenerationResult ->
+                                stringResource(R.string.margin_result_ready_pill)
+                            else -> stringResource(R.string.study_result_ready_pill)
+                        }
+                        com.xnotes.ui.AiStudyResultReadyPill(
+                            title = readyTitle,
+                            onClick = { if (isTapAllowed()) minimizeStudyResult = false },
                         )
                     }
                 }
@@ -1383,8 +2086,16 @@ private fun EditorScreen(
             pendingShareUri = null
             shareUri?.let { uri ->
                 if (asPdf) {
-                    askPdfAnnotations(context.getString(R.string.share_note)) { includeAnnotations ->
-                        shareFile(uri, asPdf = true, includeAnnotations = includeAnnotations)
+                    val shareKind = kindOf(uri)
+                    if (shareKind == com.xnotes.core.util.DocumentKind.DOCX ||
+                        shareKind == com.xnotes.core.util.DocumentKind.MARKDOWN ||
+                        shareKind == com.xnotes.core.util.DocumentKind.CANVAS
+                    ) {
+                        shareFile(uri, asPdf = true, includeAnnotations = true)
+                    } else {
+                        askPdfAnnotations(context.getString(R.string.share_note)) { includeAnnotations ->
+                            shareFile(uri, asPdf = true, includeAnnotations = includeAnnotations)
+                        }
                     }
                 } else {
                     shareFile(uri, asPdf = false)
@@ -1533,6 +2244,725 @@ private fun EditorScreen(
         if (saving) { delay(160); showSaving = saving } else showSaving = false
     }
     if (showSaving && saving) SavingDialog()
+
+    // Stage 3 & Stage 4: Global AI Markdown Export / Study Job dialogs (hosted at Activity root so they survive navigation & rotation).
+    val aiStartInBackground = remember(editor.prefsVersion) { editor.preferences.aiStartInBackground }
+    val setAiStartInBackground: (Boolean) -> Unit = { enabled ->
+        if (editor.preferences.aiStartInBackground != enabled) {
+            editor.applyHomePreferences(editor.preferences.copy(aiStartInBackground = enabled))
+        }
+    }
+    mdExportLaunch?.let { launch ->
+        com.xnotes.ui.MarkdownExportDialog(
+            launch = launch,
+            startInBackground = aiStartInBackground,
+            onStartInBackgroundChange = setAiStartInBackground,
+            aiConfigs = remember(editor.prefsVersion) { editor.preferences.aiApiConfigs },
+            onOpenAiSettings = {
+                mdExportLaunch = null
+                backstageView = com.xnotes.ui.BackstageView.PREFERENCES
+                goHome()
+            },
+            onStart = { ordered, mode, pageRange ->
+                mdExportLaunch = null
+                startMarkdownExtraction(ordered, mode, pageRange)
+            },
+            onDismiss = { mdExportLaunch = null },
+        )
+    }
+    studyDialogLaunch?.let { launch ->
+        val savedKind = remember(editor.prefsVersion) {
+            com.xnotes.platform.AiStudyGenerator.StudyOutputKind.fromId(editor.preferences.lastStudyOutputKind)
+        }
+        com.xnotes.ui.StudyOptionsDialog(
+            launch = launch,
+            initialOutputKind = savedKind,
+            startInBackground = aiStartInBackground,
+            onStartInBackgroundChange = setAiStartInBackground,
+            aiConfigs = remember(editor.prefsVersion) { editor.preferences.aiApiConfigs },
+            onOpenAiSettings = {
+                studyDialogLaunch = null
+                backstageView = com.xnotes.ui.BackstageView.PREFERENCES
+                goHome()
+            },
+            onStart = { request ->
+                studyDialogLaunch = null
+                startStudyGeneration(request)
+            },
+            onDismiss = { studyDialogLaunch = null },
+        )
+    }
+    mcqSetupLaunch?.let { launch ->
+        com.xnotes.ui.McqSetupDialog(
+            sources = launch.sources,
+            aiConfigs = remember(editor.prefsVersion) { editor.preferences.aiApiConfigs },
+            currentPage1Based = launch.currentPage1Based,
+            totalPages = launch.totalPages,
+            onDismiss = { mcqSetupLaunch = null },
+            onResume = { job ->
+                mcqSetupLaunch = null
+                resumeMcqJob(job)
+            },
+            onStart = { mode, extractionMode, language, pageRange ->
+                mcqSetupLaunch = null
+                val title = if (launch.sources.size == 1) {
+                    com.xnotes.core.util.DocumentKind.stripSuffix(launch.sources.first().name)
+                } else context.getString(R.string.study_options_multi_title, launch.sources.size)
+                startMcqGeneration(
+                    com.xnotes.platform.AiMcqGenerator.McqRequest(
+                        jobId = java.util.UUID.randomUUID().toString(),
+                        title = title,
+                        subjectKey = launch.subjectKey,
+                        mode = mode,
+                        sources = launch.sources,
+                        extractionMode = extractionMode,
+                        pageRange = pageRange,
+                        language = language,
+                    ),
+                )
+            },
+        )
+    }
+    if (showMcqHub) {
+        com.xnotes.ui.McqHubDialog(
+            onDismiss = { showMcqHub = false },
+            onResume = { job ->
+                showMcqHub = false
+                resumeMcqJob(job)
+            },
+            onStart = { title, questions, mistakesOnly ->
+                if (questions.isNotEmpty()) {
+                    mcqReturnToHub = true
+                    mcqRunnerQuestions = questions
+                    mcqRunnerLaunch = McqRunnerLaunch(title, questions, mistakesOnly)
+                    showMcqHub = false
+                }
+            },
+            onSharePdf = ::shareMcqPdf,
+            onSavePdf = ::saveMcqPdfToWorkspace,
+        )
+    }
+    mcqRunnerLaunch?.let { runner ->
+        if (mcqRunnerQuestions.isNotEmpty()) {
+            com.xnotes.ui.McqExamRunnerDialog(
+                title = runner.title,
+                questions = mcqRunnerQuestions,
+                mistakesOnly = runner.mistakesOnly,
+                onDismiss = {
+                    mcqRunnerLaunch = null
+                    mcqRunnerQuestions = emptyList()
+                    if (runner.jobId != null) com.xnotes.platform.AiStudyJobManager.dismiss(runner.jobId)
+                    if (mcqReturnToHub) showMcqHub = true
+                    mcqReturnToHub = false
+                },
+                onReviewErrors = { errors ->
+                    mcqRunnerQuestions = errors
+                    mcqRunnerLaunch = runner.copy(title = context.getString(R.string.mcq_review_exam_errors), mistakesOnly = true)
+                },
+                onSharePdf = ::shareMcqPdf,
+                onSavePdf = ::saveMcqPdfToWorkspace,
+            )
+        }
+    }
+    marginSetupLaunch?.let { launch ->
+        com.xnotes.ui.AiMarginSetupDialog(
+            source = launch.source,
+            aiConfigs = remember(editor.prefsVersion) { editor.preferences.aiApiConfigs },
+            currentPage1Based = launch.currentPage1Based,
+            totalPages = launch.totalPages,
+            applyingReady = applyingVisualMargin,
+            onDismiss = { if (!applyingVisualMargin) marginSetupLaunch = null },
+            onResume = { job ->
+                marginSetupLaunch = null
+                resumeVisualMarginJob(job)
+            },
+            onApplyReady = { job ->
+                val targetPane = findEditableOpenPaneForDoc(job.docUri)
+                if (targetPane != null) {
+                    applyVisualMarginToPane(targetPane, job)
+                } else {
+                    editor.message = context.getString(R.string.margin_open_file_to_apply_hint, job.docName)
+                }
+            },
+            onStart = { side, marginFraction, extractionMode, pageRange, language, stickyKind ->
+                marginSetupLaunch = null
+                startVisualMarginGeneration(
+                    com.xnotes.platform.AiVisualMarginGenerator.MarginRequest(
+                        jobId = java.util.UUID.randomUUID().toString(),
+                        source = launch.source,
+                        side = side,
+                        marginFraction = marginFraction,
+                        extractionMode = extractionMode,
+                        pageRange = pageRange,
+                        language = language,
+                        stickyKind = stickyKind,
+                        totalPagesHint = launch.totalPages ?: 0,
+                    ),
+                )
+            },
+        )
+    }
+    quickAskSession?.let { (targetPane, session) ->
+        val targetOpen = (targetPane === editor || targetPane === editor.secondary) &&
+            (targetPane.noteOpen || targetPane.canvasOpen)
+        LaunchedEffect(targetPane, targetOpen) {
+            if (!targetOpen) quickAskSession = null
+        }
+        if (targetOpen && !tabs.home) {
+            val capture = session.capture
+            val savedQuickPreset = remember(editor.prefsVersion) { editor.preferences.lastQuickAskAction }
+            val apiConfigs = remember(editor.prefsVersion) { editor.preferences.aiApiConfigs }
+            com.xnotes.ui.QuickAskAiSheet(
+                session = session,
+                aiConfigs = apiConfigs,
+                initialPresetId = savedQuickPreset,
+                canReadPageContext = capture.pageIndex != null,
+                onSelectPresetId = { presetId ->
+                    if (editor.preferences.lastQuickAskAction != presetId) {
+                        editor.applyHomePreferences(editor.preferences.copy(lastQuickAskAction = presetId))
+                    }
+                },
+                onLoadPageContext = capture.pageIndex?.let { pageIdx ->
+                    { targetPane.extractCurrentPageLightText(pageIdx) }
+                },
+                onInsertNote = if (capture.canInsertNote) {
+                    { answerMd ->
+                        targetPane.insertQuickAiNoteBeside(
+                            pageIndex = capture.pageIndex,
+                            anchorPageRect = capture.anchorPageRect,
+                            markdown = answerMd,
+                        )
+                    }
+                } else {
+                    null
+                },
+                onOpenAiSettings = {
+                    quickAskSession = null
+                    backstageView = com.xnotes.ui.BackstageView.PREFERENCES
+                    goHome()
+                },
+                onNotice = { msg -> targetPane.say(msg) },
+                onDismiss = { quickAskSession = null },
+            )
+        }
+    }
+    val aiJobState by com.xnotes.platform.AiStudyJobManager.state.collectAsState()
+    LaunchedEffect(aiJobState) {
+        when (val st = aiJobState) {
+            is com.xnotes.platform.AiStudyJobManager.AiJobState.Completed -> {
+                confirmCancelBgPill = false
+                if (hideAiJobDialog && lastBgCompletedNotifiedJobId != st.jobId) {
+                    lastBgCompletedNotifiedJobId = st.jobId
+                    hideAiJobDialog = false
+                    minimizeStudyResult = true
+                    val readyMsg = when (st.payload) {
+                        is com.xnotes.platform.DocumentMarkdownExtractor.ExtractionReport ->
+                            context.getString(R.string.ai_bg_completed_md)
+                        is com.xnotes.platform.McqJob -> context.getString(R.string.mcq_result_ready_pill)
+                        is com.xnotes.platform.AiVisualMarginGenerator.MarginGenerationResult ->
+                            context.getString(R.string.ai_bg_completed_margin)
+                        else -> context.getString(R.string.ai_bg_completed_study)
+                    }
+                    snackbar.showSnackbar(readyMsg, duration = androidx.compose.material3.SnackbarDuration.Short)
+                }
+            }
+            is com.xnotes.platform.AiStudyJobManager.AiJobState.Failed -> {
+                hideAiJobDialog = false
+                confirmCancelBgPill = false
+                minimizeStudyResult = false
+                val msg = if (st.cancelled) {
+                    context.getString(R.string.md_job_cancelled_cached)
+                } else if (st.error != null) {
+                    com.xnotes.platform.AiErrorClassifier.formatForUser(context, st.error)
+                } else {
+                    st.message
+                }
+                com.xnotes.platform.AiStudyJobManager.dismiss(st.jobId)
+                // Launch in Activity scope so dismissing AiJobState.Failed -> Idle does not cancel
+                // the LaunchedEffect(aiJobState) coroutine before the error Snackbar is displayed.
+                scope.launch {
+                    snackbar.showSnackbar(
+                        message = msg,
+                        duration = if (st.cancelled) androidx.compose.material3.SnackbarDuration.Short
+                        else androidx.compose.material3.SnackbarDuration.Long,
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+    if (confirmCancelBgPill && aiJobState is com.xnotes.platform.AiStudyJobManager.AiJobState.Running) {
+        com.xnotes.ui.AiPillCancelConfirmDialog(
+            onConfirmCancel = {
+                confirmCancelBgPill = false
+                com.xnotes.platform.AiStudyJobManager.cancel()
+            },
+            onDismiss = { confirmCancelBgPill = false },
+        )
+    }
+    when (val job = aiJobState) {
+        is com.xnotes.platform.AiStudyJobManager.AiJobState.Running -> {
+            if (!hideAiJobDialog) {
+                com.xnotes.ui.AiStudyJobProgressDialog(
+                    state = job,
+                    onHide = { hideAiJobDialog = true },
+                    onCancel = { com.xnotes.platform.AiStudyJobManager.cancel() },
+                )
+            }
+        }
+        is com.xnotes.platform.AiStudyJobManager.AiJobState.Completed -> {
+            when (val payload = job.payload) {
+                is com.xnotes.platform.DocumentMarkdownExtractor.ExtractionReport -> {
+                    if (!minimizeStudyResult) {
+                        com.xnotes.ui.MarkdownResultDialog(
+                            report = payload,
+                            onShare = { file, stem -> shareMarkdownFile(file, stem) },
+                            onSaveCopy = { file, stem ->
+                                pendingSaveMdFile = file
+                                val safe = stem.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().ifBlank { "export" }
+                                saveMarkdownLauncher.launch("$safe.md")
+                            },
+                            onNotify = { msg -> editor.message = msg },
+                            onGenerateStudy = { visualStyle ->
+                                val specs = payload.sourceSpecs
+                                minimizeStudyResult = false
+                                com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                                studyDialogLaunch = com.xnotes.ui.StudyDialogLaunch(
+                                    sources = specs,
+                                    preExtractedReport = payload,
+                                    initialVisualStyle = visualStyle,
+                                )
+                            },
+                            onDismiss = {
+                                minimizeStudyResult = false
+                                com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                            },
+                        )
+                    }
+                }
+                is com.xnotes.platform.AiStudyGenerator.StudyResult -> {
+                    // Item 6: Resolve source file's parent folder once per completed StudyResult.
+                    var resolvedSaveFolder by remember(job.jobId) { mutableStateOf<Pair<String?, String?>>(null to null) }
+                    LaunchedEffect(job.jobId) {
+                        resolvedSaveFolder = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            editor.resolveStudySaveFolder(payload.sourceReport.sourceSpecs)
+                        }
+                    }
+                    if (!minimizeStudyResult) {
+                        val activePane = editor.active
+                        val canInsert = !tabs.home && activePane.canInsertStudyPages
+                        val hasBothTabs = !payload.summaryMarkdown.isNullOrBlank() && payload.mindMapRoot != null
+                        val sumReceipt = if (savedSummaryJobId == job.jobId && savedSummaryUri != null && savedSummaryName != null) {
+                            com.xnotes.ui.SavedStudyReceipt(savedSummaryUri!!, savedSummaryName!!)
+                        } else null
+                        val mapReceipt = if (savedMindMapJobId == job.jobId && savedMindMapUri != null && savedMindMapName != null) {
+                            com.xnotes.ui.SavedStudyReceipt(savedMindMapUri!!, savedMindMapName!!)
+                        } else null
+                        val isSumInserted = insertedSummaryJobId == job.jobId
+                        val isMapInserted = insertedMindMapJobId == job.jobId
+                        val initialSaveFmt = remember(editor.prefsVersion) {
+                            com.xnotes.ui.StudySaveFormat.fromId(editor.preferences.lastStudySaveFormat)
+                        }
+                        val initialMindMapSaveFmt = remember(editor.prefsVersion) {
+                            com.xnotes.ui.StudySaveFormat.fromId(editor.preferences.lastMindMapSaveFormat, allowCanvas = true)
+                        }
+
+                        com.xnotes.ui.StudyResultDialog(
+                            jobId = job.jobId,
+                            result = payload,
+                            canInsertIntoOpenNote = canInsert,
+                            savingFile = savingStudyPdf,
+                            initialSaveFormat = initialSaveFmt,
+                            onSaveFormatChange = { fmt ->
+                                if (editor.preferences.lastStudySaveFormat != fmt.id) {
+                                    editor.applyHomePreferences(editor.preferences.copy(lastStudySaveFormat = fmt.id))
+                                }
+                            },
+                            initialMindMapSaveFormat = initialMindMapSaveFmt,
+                            onMindMapSaveFormatChange = { fmt ->
+                                if (editor.preferences.lastMindMapSaveFormat != fmt.id) {
+                                    editor.applyHomePreferences(editor.preferences.copy(lastMindMapSaveFormat = fmt.id))
+                                }
+                            },
+                            saveFolderName = resolvedSaveFolder.second,
+                            savedSummary = sumReceipt,
+                            savedMindMap = mapReceipt,
+                            insertedSummary = isSumInserted,
+                            insertedMindMap = isMapInserted,
+                            onOpenSavedFile = { uri, isSummaryTab ->
+                                val otherDone = if (isSummaryTab) {
+                                    mapReceipt != null || isMapInserted
+                                } else {
+                                    sumReceipt != null || isSumInserted
+                                }
+                                if (hasBothTabs && !otherDone) {
+                                    // Keep result alive as floating pill so user can still save the second tab!
+                                    minimizeStudyResult = true
+                                } else {
+                                    minimizeStudyResult = false
+                                    com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                                }
+                                openTreeFile(uri)
+                            },
+                            onSaveSummary = { fileName, markdown, format ->
+                                if (!savingStudyPdf) {
+                                    savingStudyPdf = true
+                                    scope.launch {
+                                        val targetParentId = resolvedSaveFolder.first
+                                            ?: kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                editor.resolveStudySaveFolder(payload.sourceReport.sourceSpecs).first
+                                            }
+                                        val saved = runCatching {
+                                            val doc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                editor.buildSummaryDocument(markdown, payload.sourceReport.sourceSpecs)
+                                            }
+                                            if (format == com.xnotes.ui.StudySaveFormat.NOTE) {
+                                                editor.saveStudyDocumentAsNote(fileName, doc, targetParentDocId = targetParentId)
+                                            } else {
+                                                editor.saveStudyDocumentAsPdf(fileName, doc, targetParentDocId = targetParentId)
+                                            }
+                                        }.getOrNull()
+                                        savingStudyPdf = false
+                                        if (saved != null) {
+                                            val (uri, savedName) = saved
+                                            // Item 2: Keep StudyResultDialog open with ✓ Saved badge + Open button!
+                                            savedSummaryJobId = job.jobId
+                                            savedSummaryUri = uri
+                                            savedSummaryName = savedName
+                                            editor.message = context.getString(
+                                                if (format == com.xnotes.ui.StudySaveFormat.NOTE) R.string.study_saved_xnote
+                                                else R.string.study_saved_pdf,
+                                                savedName,
+                                            )
+                                        } else {
+                                            editor.message = context.getString(
+                                                if (format == com.xnotes.ui.StudySaveFormat.NOTE) R.string.study_err_save_xnote
+                                                else R.string.study_err_save_pdf,
+                                            )
+                                        }
+                                    }
+                                }
+                            },
+                            onInsertSummary = { title, markdown ->
+                                scope.launch {
+                                    val (pw, ph) = activePane.currentPageDimensions()
+                                    val pages = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        com.xnotes.platform.MindMapCanvasBuilder.buildSummaryPages(
+                                            markdown = markdown,
+                                            pageWidth = pw,
+                                            pageHeight = ph,
+                                            measurer = activePane.studyTextMeasurer,
+                                            imageDir = activePane.studyImageDir,
+                                            figureResolver = { tag, maxW ->
+                                                com.xnotes.platform.PdfFigureCropper.cropToImageItem(
+                                                    context = context,
+                                                    sources = payload.sourceReport.sourceSpecs,
+                                                    tag = tag,
+                                                    targetDir = activePane.studyImageDir,
+                                                    maxDisplayWidth = maxW,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    val pdfBacked = activePane.insertStudyPages(
+                                        pages = pages,
+                                        bookmarkTitle = "$title · ${context.getString(R.string.study_summary_suffix)}",
+                                    )
+                                    if (pdfBacked != null) {
+                                        insertedSummaryJobId = job.jobId
+                                        if (!hasBothTabs) {
+                                            minimizeStudyResult = false
+                                            com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                                        }
+                                        editor.message = context.getString(
+                                            if (pdfBacked) R.string.study_inserted_pdf_drive_notice else R.string.study_inserted_pages,
+                                            pages.size,
+                                        )
+                                    }
+                                }
+                            },
+                            onShareSummaryMarkdown = { title, markdown ->
+                                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                    val temp = runCatching {
+                                        val dir = com.xnotes.platform.AiMarkdownCache.get(context).exportsDir()
+                                        val safe = title.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().ifBlank { "Summary" }
+                                        java.io.File(dir, "${safe}_summary.md").also { it.writeText(markdown, Charsets.UTF_8) }
+                                    }.getOrNull()
+                                    if (temp != null) {
+                                        shareMarkdownFile(temp, title)
+                                    }
+                                }
+                            },
+                            onSaveMindMap = { fileName, root, dir, visualStyle, format ->
+                                if (!savingStudyPdf) {
+                                    savingStudyPdf = true
+                                    scope.launch {
+                                        val targetParentId = resolvedSaveFolder.first
+                                            ?: kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                editor.resolveStudySaveFolder(payload.sourceReport.sourceSpecs).first
+                                            }
+                                        val saved = runCatching {
+                                            val figResolver: (com.xnotes.platform.PdfFigureCropper.FigureTag, Double) -> com.xnotes.core.model.ImageItem? = { tag, maxW ->
+                                                com.xnotes.platform.PdfFigureCropper.cropToImageItem(
+                                                    context = context,
+                                                    sources = payload.sourceReport.sourceSpecs,
+                                                    tag = tag,
+                                                    targetDir = editor.studyImageDir,
+                                                    maxDisplayWidth = maxW,
+                                                )
+                                            }
+                                            if (format == com.xnotes.ui.StudySaveFormat.CANVAS) {
+                                                val builtCanvas = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                    com.xnotes.platform.MindMapCanvasBuilder.buildStudyCanvas(
+                                                        root = root,
+                                                        measurer = editor.studyTextMeasurer,
+                                                        direction = dir,
+                                                        title = fileName,
+                                                        visualStyle = visualStyle,
+                                                        imageDir = editor.studyImageDir,
+                                                        figureResolver = figResolver,
+                                                    )
+                                                }
+                                                editor.saveStudyDocumentAsCanvas(fileName, builtCanvas, targetParentDocId = targetParentId)
+                                            } else {
+                                                val doc = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                    val builtPage = com.xnotes.platform.MindMapCanvasBuilder.buildStudyPage(
+                                                        root = root,
+                                                        measurer = editor.studyTextMeasurer,
+                                                        direction = dir,
+                                                        visualStyle = visualStyle,
+                                                        imageDir = editor.studyImageDir,
+                                                        figureResolver = figResolver,
+                                                    )
+                                                    editor.buildMindMapDocument(builtPage, fileName)
+                                                }
+                                                if (format == com.xnotes.ui.StudySaveFormat.NOTE) {
+                                                    editor.saveStudyDocumentAsNote(fileName, doc, targetParentDocId = targetParentId)
+                                                } else {
+                                                    editor.saveStudyDocumentAsPdf(fileName, doc, targetParentDocId = targetParentId)
+                                                }
+                                            }
+                                        }.getOrNull()
+                                        savingStudyPdf = false
+                                        if (saved != null) {
+                                            val (uri, savedName) = saved
+                                            // Item 2: Keep StudyResultDialog open with ✓ Saved badge + Open button!
+                                            savedMindMapJobId = job.jobId
+                                            savedMindMapUri = uri
+                                            savedMindMapName = savedName
+                                            val savedRes = when (format) {
+                                                com.xnotes.ui.StudySaveFormat.CANVAS -> R.string.study_saved_xcanvas
+                                                com.xnotes.ui.StudySaveFormat.NOTE -> R.string.study_saved_xnote
+                                                com.xnotes.ui.StudySaveFormat.PDF -> R.string.study_saved_pdf
+                                            }
+                                            editor.message = context.getString(savedRes, savedName)
+                                        } else {
+                                            val errRes = when (format) {
+                                                com.xnotes.ui.StudySaveFormat.CANVAS -> R.string.study_err_save_xcanvas
+                                                com.xnotes.ui.StudySaveFormat.NOTE -> R.string.study_err_save_xnote
+                                                com.xnotes.ui.StudySaveFormat.PDF -> R.string.study_err_save_pdf
+                                            }
+                                            editor.message = context.getString(errRes)
+                                        }
+                                    }
+                                }
+                            },
+                            onInsertMindMap = { title, root, dir, visualStyle ->
+                                scope.launch {
+                                    val page = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                        com.xnotes.platform.MindMapCanvasBuilder.buildStudyPage(
+                                            root = root,
+                                            measurer = activePane.studyTextMeasurer,
+                                            direction = dir,
+                                            visualStyle = visualStyle,
+                                            imageDir = activePane.studyImageDir,
+                                            figureResolver = { tag, maxW ->
+                                                com.xnotes.platform.PdfFigureCropper.cropToImageItem(
+                                                    context = context,
+                                                    sources = payload.sourceReport.sourceSpecs,
+                                                    tag = tag,
+                                                    targetDir = activePane.studyImageDir,
+                                                    maxDisplayWidth = maxW,
+                                                )
+                                            },
+                                        )
+                                    }
+                                    val pdfBacked = activePane.insertStudyPages(
+                                        pages = listOf(page),
+                                        bookmarkTitle = "$title · ${context.getString(R.string.study_mindmap_suffix)}",
+                                    )
+                                    if (pdfBacked != null) {
+                                        insertedMindMapJobId = job.jobId
+                                        if (!hasBothTabs) {
+                                            minimizeStudyResult = false
+                                            com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                                        }
+                                        editor.message = context.getString(
+                                            if (pdfBacked) R.string.study_inserted_pdf_drive_notice else R.string.study_inserted_pages,
+                                            1,
+                                        )
+                                    }
+                                }
+                            },
+                            onMinimize = { minimizeStudyResult = true },
+                            onNotify = { msg -> editor.message = msg },
+                            onDismiss = {
+                                minimizeStudyResult = false
+                                com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                            },
+                        )
+                    }
+                }
+                is com.xnotes.platform.McqJob -> {
+                    if (!minimizeStudyResult) {
+                        LaunchedEffect(job.jobId) {
+                            val questions = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                com.xnotes.platform.McqStore.get(context).getQuestions(payload.jobId)
+                            }
+                            if (questions.isEmpty()) {
+                                showMcqHub = true
+                            } else {
+                                mcqRunnerQuestions = questions
+                                mcqRunnerLaunch = McqRunnerLaunch(payload.title, questions, mistakesOnly = false, jobId = job.jobId)
+                            }
+                        }
+                    }
+                }
+                is com.xnotes.platform.AiVisualMarginGenerator.MarginGenerationResult -> {
+                    if (!minimizeStudyResult) {
+                        val targetPane = findEditableOpenPaneForDoc(payload.job.docUri)
+                        com.xnotes.ui.AiMarginReadyDialog(
+                            result = payload,
+                            isTargetDocOpen = targetPane != null,
+                            applying = applyingVisualMargin,
+                            onApplyNow = {
+                                val paneNow = findEditableOpenPaneForDoc(payload.job.docUri)
+                                if (paneNow != null) {
+                                    applyVisualMarginToPane(paneNow, payload.job, dismissJobId = job.jobId)
+                                } else {
+                                    editor.message = context.getString(R.string.margin_open_file_to_apply_hint, payload.job.docName)
+                                }
+                            },
+                            onDismiss = {
+                                minimizeStudyResult = false
+                                com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+                            },
+                        )
+                    }
+                }
+                else -> com.xnotes.platform.AiStudyJobManager.dismiss(job.jobId)
+            }
+        }
+        else -> Unit
+    }
+}
+
+/**
+ * Top-level helper launching Markdown extraction inside [com.xnotes.platform.AiStudyJobManager]
+ * using strictly `applicationContext` and pure value objects so the long-lived background lambda
+ * can NEVER retain an Activity or Editor reference across screen rotations (Item 15 — 2 GB RAM).
+ */
+private fun launchDetachedMarkdownExtractionJob(
+    appContext: android.content.Context,
+    sources: List<com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec>,
+    mode: com.xnotes.platform.DocumentMarkdownExtractor.ExtractionMode,
+    pageRange: com.xnotes.platform.DocumentMarkdownExtractor.PageRange?,
+    aiConfigs: List<com.xnotes.settings.AiApiConfig>,
+    title: String,
+    initialPhase: String,
+): Boolean = com.xnotes.platform.AiStudyJobManager.start(
+    kind = com.xnotes.platform.AiStudyJobManager.JobKind.MARKDOWN_EXPORT,
+    title = title,
+    initialPhase = initialPhase,
+) { cancelled, updateProgress ->
+    com.xnotes.platform.DocumentMarkdownExtractor.extractToMarkdownFile(
+        context = appContext,
+        sources = sources,
+        mode = mode,
+        aiConfigs = aiConfigs,
+        cancelled = cancelled,
+        onProgress = updateProgress,
+        pageRange = pageRange,
+    )
+}
+
+/**
+ * Top-level helper launching AI Study Summary / Mind Map generation inside
+ * [com.xnotes.platform.AiStudyJobManager] with ZERO references to Activity or Editor (Item 15).
+ */
+private fun launchDetachedMcqGenerationJob(
+    appContext: android.content.Context,
+    request: com.xnotes.platform.AiMcqGenerator.McqRequest,
+    aiConfigs: List<com.xnotes.settings.AiApiConfig>,
+    executionMode: com.xnotes.settings.AiExecutionMode,
+    title: String,
+): Boolean = com.xnotes.platform.AiStudyJobManager.start(
+    kind = com.xnotes.platform.AiStudyJobManager.JobKind.STUDY_MCQ,
+    title = title,
+    initialPhase = "Preparing MCQ exam…",
+) { cancelled, updateProgress ->
+    com.xnotes.platform.AiMcqGenerator.generate(
+        context = appContext,
+        request = request,
+        aiConfigs = aiConfigs,
+        executionMode = executionMode,
+        cancelled = cancelled,
+        onProgress = updateProgress,
+    )
+}
+
+/**
+ * Top-level helper launching Batch AI Visual Margin generation inside
+ * [com.xnotes.platform.AiStudyJobManager] with ZERO references to Activity or Editor (2 GB RAM).
+ */
+private fun launchDetachedVisualMarginJob(
+    appContext: android.content.Context,
+    request: com.xnotes.platform.AiVisualMarginGenerator.MarginRequest,
+    aiConfigs: List<com.xnotes.settings.AiApiConfig>,
+    executionMode: com.xnotes.settings.AiExecutionMode,
+    title: String,
+): Boolean = com.xnotes.platform.AiStudyJobManager.start(
+    kind = com.xnotes.platform.AiStudyJobManager.JobKind.STUDY_VISUAL_MARGIN,
+    title = title,
+    initialPhase = "Preparing visual margins…",
+) { cancelled, updateProgress ->
+    com.xnotes.platform.AiVisualMarginGenerator.generate(
+        context = appContext,
+        request = request,
+        aiConfigs = aiConfigs,
+        executionMode = executionMode,
+        cancelled = cancelled,
+        onProgress = updateProgress,
+    )
+}
+
+private fun launchDetachedStudyGenerationJob(
+    appContext: android.content.Context,
+    request: com.xnotes.platform.AiStudyGenerator.StudyRequest,
+    aiConfigs: List<com.xnotes.settings.AiApiConfig>,
+    executionMode: com.xnotes.settings.AiExecutionMode,
+    title: String,
+    initialPhase: String,
+): Boolean {
+    val jobKind = if (request.outputKind == com.xnotes.platform.AiStudyGenerator.StudyOutputKind.MIND_MAP) {
+        com.xnotes.platform.AiStudyJobManager.JobKind.STUDY_MIND_MAP
+    } else {
+        com.xnotes.platform.AiStudyJobManager.JobKind.STUDY_SUMMARY
+    }
+    return com.xnotes.platform.AiStudyJobManager.start(
+        kind = jobKind,
+        title = title,
+        initialPhase = initialPhase,
+    ) { cancelled, updateProgress ->
+        com.xnotes.platform.AiStudyGenerator.generate(
+            context = appContext,
+            request = request,
+            aiConfigs = aiConfigs,
+            executionMode = executionMode,
+            cancelled = cancelled,
+            onProgress = updateProgress,
+        )
+    }
 }
 
 /** A pending "unsaved changes" prompt: the pane it asks about, and what to run once it's settled. */
@@ -1540,6 +2970,26 @@ private class GuardRequest(val editor: Editor, val action: () -> Unit)
 
 /** A picked image on its way into [editor], at [at] when a long-press chose the spot. */
 private class PendingInsert(val editor: Editor, val at: com.xnotes.core.geometry.Pt?)
+
+private data class McqSetupLaunch(
+    val sources: List<com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec>,
+    val subjectKey: String,
+    val currentPage1Based: Int? = null,
+    val totalPages: Int? = null,
+)
+
+private data class McqRunnerLaunch(
+    val title: String,
+    val initialQuestions: List<com.xnotes.platform.McqQuestion>,
+    val mistakesOnly: Boolean,
+    val jobId: Long? = null,
+)
+
+private data class MarginSetupLaunch(
+    val source: com.xnotes.platform.DocumentMarkdownExtractor.SourceSpec,
+    val currentPage1Based: Int? = null,
+    val totalPages: Int? = null,
+)
 
 /** Side-panel pages of [editor] waiting on a SAF "Save as" destination. */
 private class PendingPages(val editor: Editor, val pages: List<Int>)
@@ -1611,6 +3061,10 @@ private class PaneActions(
     val onOpenBackstage: () -> Unit,
     /** Close just this pane, leaving the other one to fill the window. */
     val onClosePane: (Editor) -> Unit,
+    val onOpenSameFileSplit: () -> Unit,
+    val onOpenSecondFile: (String) -> Unit,
+    val onSwapSplitPanes: () -> Unit,
+    val onCloseSecondPane: () -> Unit,
     val onInsertImage: (Editor, com.xnotes.core.geometry.Pt?) -> Unit,
     val onInsertCanvasImage: (Editor, com.xnotes.core.geometry.Pt?) -> Unit,
     /** Take a photo with the camera app and place it like an inserted picture, on the canvas when [Editor.canvasOpen]. */
@@ -1630,6 +3084,12 @@ private class PaneActions(
     val onSavePagesAsPdf: (Editor, List<Int>) -> Unit,
     val onSavePagesAsImages: (Editor, List<Int>) -> Unit,
     val onInsertPdf: (Editor, Int) -> Unit,
+    val onExportMarkdown: (Editor) -> Unit,
+    val onExportPdf: (Editor) -> Unit,
+    val onAiStudy: (Editor) -> Unit,
+    val onMcqExam: (Editor) -> Unit,
+    val onAiVisualMargin: (Editor) -> Unit,
+    val onQuickAskAi: (Editor, com.xnotes.ui.QuickAskCapture) -> Unit,
 )
 
 /** A recording's file name when it leaves the app: its name, made safe for any folder, and its format. */
@@ -1663,7 +3123,7 @@ private val DIVIDER = 16.dp
 private val DIVIDER_LINE = 2.dp
 
 /** The hairline along the top of each split pane, in the accent over the focused one. */
-private val FOCUS_LINE = 2.dp
+private val FOCUS_LINE = 3.dp
 
 /**
  * Makes the open panes opaque to touch. Compose stops hit-testing lower siblings once a higher one
@@ -1771,7 +3231,7 @@ private fun SplitHost(editor: Editor, actions: PaneActions) {
                 bar = {
                     key(shown) {
                         CompositionLocalProvider(com.xnotes.ui.glass.LocalGlassMenus provides sharedMenus.takeUnless { shown.canvasOpen }) {
-                            PaneBar(shown, actions, closable = true)
+                            PaneBar(shown, editor, actions, closable = true)
                         }
                     }
                 },
@@ -1786,7 +3246,7 @@ private fun SplitHost(editor: Editor, actions: PaneActions) {
 
 /** The bar of [editor]'s document: the canvas's own on a canvas, the note's on a note. */
 @Composable
-private fun PaneBar(editor: Editor, actions: PaneActions, closable: Boolean) {
+private fun PaneBar(editor: Editor, app: Editor, actions: PaneActions, closable: Boolean) {
     val onClose = if (closable) ({ actions.onClosePane(editor) }) else null
     if (editor.canvasOpen) {
         // The canvas is drawn by OpenGL, which glass cannot see through, so its chrome stays solid.
@@ -1797,12 +3257,25 @@ private fun PaneBar(editor: Editor, actions: PaneActions, closable: Boolean) {
                 onToggleFullscreen = actions.onToggleFullscreen,
                 onOpenBackstage = actions.onOpenBackstage,
                 onInsertImage = { actions.onInsertCanvasImage(editor, null) },
+                onAddStickers = actions.onAddStickers,
                 onClosePane = onClose,
                 onInsertAudio = { actions.onInsertAudio(editor) },
                 onRecordAudio = { actions.onRecordAudio(editor) },
                 onTakePhoto = { actions.onTakePhoto(editor) },
                 tabs = editor.tabs,
                 onToggleTheme = { editor.toggleLightDarkMode() },
+                onExportMarkdown = { actions.onExportMarkdown(editor) },
+                onExportPdf = { actions.onExportPdf(editor) },
+                onAiStudy = { actions.onAiStudy(editor) },
+                onMcqExam = { actions.onMcqExam(editor) },
+                parentEditor = editor,
+                onOpenFile = { uri -> actions.onOpenFile(editor, uri) },
+                inSplit = app.inSplit,
+                isSameFileSplit = app.isSameFileSplit,
+                onOpenSameFileSplit = actions.onOpenSameFileSplit,
+                onOpenSecondFile = actions.onOpenSecondFile,
+                onSwapSplitPanes = actions.onSwapSplitPanes,
+                onCloseSecondPane = actions.onCloseSecondPane,
             )
         }
     } else {
@@ -1820,6 +3293,17 @@ private fun PaneBar(editor: Editor, actions: PaneActions, closable: Boolean) {
                 onRecordAudio = { actions.onRecordAudio(editor) },
                 onTakePhoto = { actions.onTakePhoto(editor) },
                 onOpenFile = { uri -> actions.onOpenFile(editor, uri) },
+                inSplit = app.inSplit,
+                isSameFileSplit = app.isSameFileSplit,
+                onOpenSameFileSplit = actions.onOpenSameFileSplit,
+                onOpenSecondFile = actions.onOpenSecondFile,
+                onSwapSplitPanes = actions.onSwapSplitPanes,
+                onCloseSecondPane = actions.onCloseSecondPane,
+                onExportMarkdown = { actions.onExportMarkdown(editor) },
+                onExportPdf = { actions.onExportPdf(editor) },
+                onAiStudy = { actions.onAiStudy(editor) },
+                onMcqExam = { actions.onMcqExam(editor) },
+                onAiVisualMargin = { actions.onAiVisualMargin(editor) },
             )
         }
     }
@@ -1886,7 +3370,7 @@ private fun EditorPane(
                         .background((if (focused) palette.accent else palette.border).toComposeColor()),
                 )
             }
-            val bar: @Composable () -> Unit = { PaneBar(editor, actions, closable) }
+            val bar: @Composable () -> Unit = { PaneBar(editor, app, actions, closable) }
             if (editor.canvasOpen) {
                 val canvas = editor.infinite
                 // The canvas is drawn by OpenGL, which glass cannot see through, so its chrome stays solid.
@@ -1899,7 +3383,9 @@ private fun EditorPane(
                             update = { canvas.view.publish() },
                         )
                         canvas.editingField?.let { field ->
-                            com.xnotes.ui.TextEditorOverlay(canvas, field)
+                            androidx.compose.runtime.key(canvas.editingSessionSeq) {
+                                com.xnotes.ui.TextEditorOverlay(canvas, field)
+                            }
                         }
                         floatingBar()
                         com.xnotes.ui.SelectionMenu(
@@ -1907,9 +3393,32 @@ private fun EditorPane(
                             onSaveAudio = { actions.onSaveAudio(editor, it) },
                             onShareAudio = { actions.onShareAudio(editor, it) },
                             onShareImage = actions.onShareImage,
+                            onAskAi = {
+                                canvas.captureSelectionForAskAi()?.let { cap -> actions.onQuickAskAi(editor, cap) }
+                            },
                         )
+                        com.xnotes.ui.LoopLassoButton(canvas)
                         com.xnotes.ui.CropOverlay(canvas)
+                        com.xnotes.ui.ScreenshotMenu(
+                            canvas,
+                            onShare = actions.onShareImage,
+                            onAskAi = {
+                                canvas.captureScreenshotForAskAi()?.let { cap -> actions.onQuickAskAi(editor, cap) }
+                            },
+                        )
                         com.xnotes.ui.TextStyleBar(canvas)
+                        canvas.editingStickyNote?.let { sticky ->
+                            com.xnotes.ui.StickyNoteEditDialog(
+                                sticky = sticky,
+                                onSave = { txt, col, kind, style ->
+                                    editor.rememberStickyDefaults(kind, style, col)
+                                    canvas.applyStickyNoteEdit(sticky, txt, col, kind, style)
+                                },
+                                onCollapse = { canvas.setStickyNoteCollapsed(sticky, true) },
+                                onClearInk = { canvas.clearStickyNoteStrokes(sticky) },
+                                onDismiss = { canvas.dismissStickyNoteEditor() },
+                            )
+                        }
                         com.xnotes.ui.LongPressMenu(canvas, onInsertImageAt = { c -> actions.onInsertCanvasImage(editor, c) })
                         ZoomPill(canvas)
                         com.xnotes.ui.CanvasDebugOverlay(canvas)
@@ -1973,12 +3482,31 @@ private fun EditorPane(
                                 onSaveAudio = { actions.onSaveAudio(editor, it) },
                                 onShareAudio = { actions.onShareAudio(editor, it) },
                                 onShareImage = actions.onShareImage,
+                                onAskAi = {
+                                    editor.captureSelectionForAskAi()?.let { cap -> actions.onQuickAskAi(editor, cap) }
+                                },
                             )
+                            com.xnotes.ui.LoopLassoButton(editor)
                             com.xnotes.ui.CropOverlay(editor)
-                            com.xnotes.ui.ScreenshotMenu(editor, onShare = actions.onShareImage)
+                            com.xnotes.ui.ScreenshotMenu(
+                                editor,
+                                onShare = actions.onShareImage,
+                                onAskAi = {
+                                    editor.captureScreenshotForAskAi()?.let { cap -> actions.onQuickAskAi(editor, cap) }
+                                },
+                            )
                             com.xnotes.ui.TextStyleBar(editor)
                             com.xnotes.ui.LongPressMenu(editor, onInsertImageAt = { c -> actions.onInsertImage(editor, c) })
                             com.xnotes.ui.FlowEditMenu(editor)
+                            editor.editingStickyNote?.let { (pageIdx, sticky) ->
+                                com.xnotes.ui.StickyNoteEditDialog(
+                                    sticky = sticky,
+                                    onSave = { txt, col, kind, style -> editor.applyStickyNoteEdit(pageIdx, sticky, txt, col, kind, style) },
+                                    onCollapse = { editor.setStickyNoteCollapsed(pageIdx, sticky, true) },
+                                    onClearInk = { editor.clearStickyNoteStrokes(pageIdx, sticky) },
+                                    onDismiss = { editor.dismissStickyNoteEditor() },
+                                )
+                            }
                             com.xnotes.ui.PdfSelectionMenu(editor)
                             com.xnotes.ui.MarkupNotePeek(editor)
                             com.xnotes.ui.MarkupMenu(editor)
@@ -1988,6 +3516,7 @@ private fun EditorPane(
                             com.xnotes.ui.FlowTableMenu(editor)
                             com.xnotes.ui.TableChrome(editor)
                             ZoomPill(editor)
+                            SmartPageScrollbar(editor)
                         }
                     }
                     // The panel follows the toolbar: floating beside a floating bar, docked beside a docked one.
@@ -2000,6 +3529,19 @@ private fun EditorPane(
                         if (editor.sidebarVisible) {
                             val clear = Modifier.padding(com.xnotes.ui.LocalToolbarCover.current)
                             panel(if (floatingPanel) clear.padding(8.dp) else clear)
+                        }
+                        if (closable && !editor.readOnly) {
+                            com.xnotes.ui.SplitPaneHeaderBadge(
+                                title = editor.title,
+                                active = focused,
+                                liveSync = app.isSameFileSplit,
+                                onActivate = { app.focusPane(editor.pane) },
+                                onClose = { actions.onClosePane(editor) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(com.xnotes.ui.LocalToolbarCover.current)
+                                    .padding(top = 6.dp, end = 8.dp),
+                            )
                         }
                         if (menus == null) com.xnotes.ui.glass.GlassMenuLayer(glassMenus)
                     }
@@ -2049,9 +3591,7 @@ private fun SplitDivider(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // The line itself: thin, in the border colour, and running the whole way, so only the focus
-        // line along the top is accent. Stacked, the lower pane's focus line is the seam, so none is
-        // drawn over it. The empty margin either side is what the finger actually catches.
+        // The line itself plus a subtle centered drag handle pill so resizing is immediately discoverable.
         if (sideBySide) {
             Box(
                 Modifier
@@ -2059,6 +3599,28 @@ private fun SplitDivider(
                     .padding(horizontal = (DIVIDER - DIVIDER_LINE) / 2)
                     .clip(RoundedCornerShape(DIVIDER_LINE / 2))
                     .background(palette.border.toComposeColor()),
+            )
+            Box(
+                Modifier
+                    .width(5.dp)
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(palette.textDim.toComposeColor().copy(alpha = 0.55f)),
+            )
+        } else {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(vertical = (DIVIDER - DIVIDER_LINE) / 2)
+                    .clip(RoundedCornerShape(DIVIDER_LINE / 2))
+                    .background(palette.border.toComposeColor()),
+            )
+            Box(
+                Modifier
+                    .width(36.dp)
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(palette.textDim.toComposeColor().copy(alpha = 0.55f)),
             )
         }
     }

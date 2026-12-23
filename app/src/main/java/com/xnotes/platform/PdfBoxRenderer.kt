@@ -318,7 +318,8 @@ internal class PdfBoxRenderer(
         if (dest.w <= 0.0 || dest.h <= 0.0) return
         val turned = orientation % 180 != 0
         val p = part?.takeIf { it.w > 0.0 && it.h > 0.0 && !com.xnotes.core.model.ImageCrop.isWhole(it) }
-        val (reqW, reqH) = if (ImageDecoder.isVector(image.file.path)) {
+        val isVec = ImageDecoder.isVector(image.file.path)
+        val (reqW, reqH) = if (isVec) {
             val w = (dest.w * abs(sx) * VECTOR_EXPORT_SCALE).toInt().coerceIn(1, EXPORT_CAP_PX)
             val h = (dest.h * abs(sy) * VECTOR_EXPORT_SCALE).toInt().coerceIn(1, EXPORT_CAP_PX)
             val (iw, ih) = if (turned) h to w else w to h
@@ -327,25 +328,38 @@ internal class PdfBoxRenderer(
         } else {
             EXPORT_CAP_PX to EXPORT_CAP_PX
         }
-        var bmp = ImageDecoder.decodeSampledFile(image.file.path, reqW, reqH) ?: return
-        if (p != null) {
-            // Only the part goes into the file: the pixels of it, before the picture turns or mirrors.
-            val l = (p.left * bmp.width).toInt().coerceIn(0, bmp.width - 1)
-            val t = (p.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
-            val r = kotlin.math.ceil(p.right * bmp.width).toInt().coerceIn(l + 1, bmp.width)
-            val b = kotlin.math.ceil(p.bottom * bmp.height).toInt().coerceIn(t + 1, bmp.height)
-            bmp = Bitmap.createBitmap(bmp, l, t, r - l, b - t)
-        }
-        val o = ((orientation % 360) + 360) % 360
-        if (o != 0 || flip != Flip.NONE) {
-            val m = android.graphics.Matrix().apply {
-                postRotate(o.toFloat())
-                postScale(if (flip.x) -1f else 1f, if (flip.y) -1f else 1f)
+        val decoded = ImageDecoder.decodeSampledFile(image.file.path, reqW, reqH) ?: return
+        var bmp = decoded
+        try {
+            if (p != null) {
+                // Only the part goes into the file: the pixels of it, before the picture turns or mirrors.
+                val l = (p.left * bmp.width).toInt().coerceIn(0, bmp.width - 1)
+                val t = (p.top * bmp.height).toInt().coerceIn(0, bmp.height - 1)
+                val r = kotlin.math.ceil(p.right * bmp.width).toInt().coerceIn(l + 1, bmp.width)
+                val b = kotlin.math.ceil(p.bottom * bmp.height).toInt().coerceIn(t + 1, bmp.height)
+                val cropped = Bitmap.createBitmap(bmp, l, t, r - l, b - t)
+                if (cropped !== bmp && !isVec) bmp.recycle()
+                bmp = cropped
             }
-            bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            val o = ((orientation % 360) + 360) % 360
+            if (o != 0 || flip != Flip.NONE) {
+                val m = android.graphics.Matrix().apply {
+                    postRotate(o.toFloat())
+                    postScale(if (flip.x) -1f else 1f, if (flip.y) -1f else 1f)
+                }
+                val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                if (transformed !== bmp && (bmp !== decoded || !isVec)) bmp.recycle()
+                bmp = transformed
+            }
+            tag()
+            if (angle == 0.0) placeBitmap(bmp, dest) else placeTurnedBitmap(bmp, dest, angle)
+        } finally {
+            // Vector bitmaps returned straight from decodeSampledFile live in ImageDecoder.bitmapCache;
+            // every newly decoded raster or cropped/rotated bitmap is private to this call and recycled immediately.
+            if (bmp !== decoded || !isVec) {
+                runCatching { if (!bmp.isRecycled) bmp.recycle() }
+            }
         }
-        tag()
-        if (angle == 0.0) placeBitmap(bmp, dest) else placeTurnedBitmap(bmp, dest, angle)
     }
 
     /**

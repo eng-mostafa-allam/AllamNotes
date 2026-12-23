@@ -42,6 +42,14 @@ object EraseRule {
     fun takesFill(item: CanvasItem, cx: Double, cy: Double, r: Double): Boolean =
         item is ShapeItem && !item.isFill && erasable(item) && touchesFill(item, cx, cy, r) && !touchesLine(item, cx, cy, r)
 
-    /** Whether an eraser may touch [item] at all. */
-    fun erasable(item: CanvasItem): Boolean = !item.locked && item !is ImageItem && item !is TextItem && item !is AudioItem
+    /**
+     * Whether an eraser may touch [item] at all.
+     * Pictures, text boxes, audio pills, sticky note cards, and locked items (including locked
+     * mind-map connectors) are spared by the eraser. Normal unlocked user connectors remain erasable.
+     */
+    fun erasable(item: CanvasItem): Boolean = !item.locked &&
+        item !is ImageItem &&
+        item !is TextItem &&
+        item !is AudioItem &&
+        item !is StickyNoteItem
 }

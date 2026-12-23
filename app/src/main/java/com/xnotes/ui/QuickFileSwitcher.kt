@@ -78,10 +78,31 @@ internal fun QuickFileSwitcherButton(
 }
 
 @Composable
-private fun QuickFileSwitcherPopup(
+internal fun QuickFileSwitcherPopup(
     editor: Editor,
     onPickFile: (String) -> Unit,
     onDismiss: () -> Unit,
+    title: String = stringResource(R.string.quick_file_switcher),
+    seedUri: String? = editor.currentUri,
+) {
+    ToolMenu(
+        title = title,
+        onDismiss = onDismiss,
+        width = 330.dp,
+    ) {
+        QuickFilePickerBody(
+            editor = editor,
+            seedUri = seedUri,
+            onPickFile = onPickFile,
+        )
+    }
+}
+
+@Composable
+internal fun QuickFilePickerBody(
+    editor: Editor,
+    seedUri: String? = editor.currentUri,
+    onPickFile: (String) -> Unit,
 ) {
     val palette = LocalPalette.current
     val root = editor.browseRoot
@@ -96,9 +117,9 @@ private fun QuickFileSwitcherPopup(
         value = if (root != null) withContext(Dispatchers.IO) { editor.browseRootName(root) } ?: "" else ""
     }
 
-    LaunchedEffect(root, editor.currentUri) {
+    LaunchedEffect(root, seedUri) {
         if (root == null || initialized) return@LaunchedEffect
-        val current = editor.currentUri
+        val current = seedUri
         val parentUri = if (current != null) {
             withContext(Dispatchers.IO) { editor.parentFolderUriOf(root, current) }
         } else null
@@ -120,13 +141,9 @@ private fun QuickFileSwitcherPopup(
     }
 
     val recents = remember(editor.recentDocs) { editor.recentDocs }
-    val currentUri = editor.currentUri
+    val currentUri = seedUri
 
-    ToolMenu(
-        title = stringResource(R.string.quick_file_switcher),
-        onDismiss = onDismiss,
-        width = 330.dp,
-    ) {
+    Column(Modifier.fillMaxWidth()) {
         // Folder vs Recent toggle pills
         if (root != null) {
             Row(
@@ -202,7 +219,10 @@ private fun QuickFileSwitcherPopup(
                         Modifier
                             .clip(MaterialTheme.shapes.small)
                             .background(panelColors().raised)
-                            .clickable { stack.removeAt(stack.lastIndex) }
+                            .clickable {
+                                stack.removeAt(stack.lastIndex)
+                                filter = ""
+                            }
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -240,7 +260,20 @@ private fun QuickFileSwitcherPopup(
                 else list.filter { DocumentKind.stripSuffix(it.name).contains(needle, ignoreCase = true) }
             }
 
-            if (items.isEmpty()) {
+            if (folderEntries == null) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 22.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.material3.CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = palette.accent.toComposeColor(),
+                    )
+                }
+            } else if (items.isEmpty()) {
                 Text(
                     stringResource(R.string.quick_switcher_empty),
                     color = palette.textDim.toComposeColor(),
@@ -261,6 +294,7 @@ private fun QuickFileSwitcherPopup(
                             entry.isDir -> XnotesIcons.folder
                             DocumentKind.ofName(entry.name) == DocumentKind.PDF -> XnotesIcons.pdf
                             DocumentKind.ofName(entry.name) == DocumentKind.DOCX -> XnotesIcons.word
+                            DocumentKind.ofName(entry.name) == DocumentKind.MARKDOWN -> XnotesIcons.markdown
                             DocumentKind.ofName(entry.name) == DocumentKind.CANVAS -> XnotesIcons.canvas
                             else -> XnotesIcons.file
                         }
@@ -310,6 +344,7 @@ private fun QuickFileSwitcherPopup(
                         val icon = when (DocumentKind.ofName(rec.name)) {
                             DocumentKind.PDF -> XnotesIcons.pdf
                             DocumentKind.DOCX -> XnotesIcons.word
+                            DocumentKind.MARKDOWN -> XnotesIcons.markdown
                             DocumentKind.CANVAS -> XnotesIcons.canvas
                             else -> XnotesIcons.file
                         }

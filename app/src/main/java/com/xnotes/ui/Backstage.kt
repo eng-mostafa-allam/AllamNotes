@@ -206,6 +206,12 @@ fun Backstage(
     onImportTemplate: () -> Unit = {},
     /** The New note screen asked to make a cover or page template from a picture. */
     onTemplateFromImage: (com.xnotes.core.template.TemplateKind) -> Unit = {},
+    /** Export one or more files to a merged Markdown (`.md`) document. */
+    onExportMarkdown: (List<BrowseEntry>) -> Unit = {},
+    /** Generate AI Summary and/or Mind Map for one or more files. */
+    onAiStudy: (List<BrowseEntry>) -> Unit = {},
+    onMcqExam: (List<BrowseEntry>, String) -> Unit = { _, _ -> },
+    onOpenMcqHub: () -> Unit = {},
 ) {
     // Below this width the sidebar becomes a slide-over drawer instead of a persistent pane.
     val compact = LocalConfiguration.current.screenWidthDp < COMPACT_WIDTH_DP
@@ -223,6 +229,10 @@ fun Backstage(
         exportPdfs = onExportPdfs,
         importTemplate = onImportTemplate,
         templateFromImage = onTemplateFromImage,
+        exportMarkdown = onExportMarkdown,
+        aiStudy = onAiStudy,
+        mcqExam = onMcqExam,
+        openMcqHub = onOpenMcqHub,
     )
     // The backstage is the root of the stack — ordinary base content, not a dialog. The activity
     // window already runs edge-to-edge with the system bars hidden (EditorActivity.applyFullscreen).
@@ -588,7 +598,7 @@ private fun BackstageMain(
         }
         Box(Modifier.weight(1f).fillMaxWidth().padding(start = PANE_GUTTER, end = PANE_GUTTER, top = 4.dp, bottom = 12.dp)) {
             when (view) {
-                BackstageView.HOME -> HomePane(editor, calls, createMode, onCreateMode, sidebarOpen, onShowSidebar, link)
+                BackstageView.HOME -> HomePane(editor, calls, createMode, onCreateMode, sidebarOpen, onShowSidebar, link, onOpenPreferences)
                 BackstageView.PREFERENCES -> PreferencesPane(editor, compact, sidebarOpen, onShowSidebar, onBackToHome, onImportCodeTheme, onImportFont, onBackup)
                 BackstageView.TRASH -> TrashPane(editor, sidebarOpen, onShowSidebar, onOpenPreferences)
                 BackstageView.ABOUT -> AboutPane()
@@ -838,6 +848,10 @@ private class ExplorerCalls(
     val exportPdfs: (List<BrowseEntry>, String, () -> Unit) -> Unit,
     val importTemplate: () -> Unit,
     val templateFromImage: (com.xnotes.core.template.TemplateKind) -> Unit,
+    val exportMarkdown: (List<BrowseEntry>) -> Unit,
+    val aiStudy: (List<BrowseEntry>) -> Unit,
+    val mcqExam: (List<BrowseEntry>, String) -> Unit,
+    val openMcqHub: () -> Unit,
 )
 
 @Composable
@@ -849,12 +863,13 @@ private fun HomePane(
     sidebarOpen: Boolean,
     onShowSidebar: () -> Unit,
     link: ExplorerLink,
+    onOpenPreferences: () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
     // A tap on empty space anywhere in the pane drops focus from the search field, dismissing it
     // (children like tiles and buttons consume their own taps, so this only fires "outside").
     Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { focusManager.clearFocus() } }) {
-        ExplorerSection(editor, calls, createMode, onCreateMode, sidebarOpen, onShowSidebar, link)
+        ExplorerSection(editor, calls, createMode, onCreateMode, sidebarOpen, onShowSidebar, link, onOpenPreferences)
     }
 }
 
@@ -903,6 +918,7 @@ private fun ExplorerSection(
     sidebarOpen: Boolean,
     onShowSidebar: () -> Unit,
     link: ExplorerLink,
+    onOpenPreferences: () -> Unit,
 ) {
     val palette = LocalPalette.current
     val root = editor.browseRoot
@@ -954,6 +970,7 @@ private fun ExplorerSection(
     val rootDocId = remember(root) { editor.browseRootDocId(root) }
     val stack = remember(root) { mutableStateListOf<Pair<String, String>>() }
     val currentDocId = if (stack.isEmpty()) rootDocId else stack.last().first
+    LaunchedEffect(currentDocId) { editor.lastExplorerFolderDocId = currentDocId }
     var refreshKey by remember(root) { mutableIntStateOf(0) }
     var fieldError by remember(root) { mutableStateOf<String?>(null) }
     var renaming by remember(root) { mutableStateOf<BrowseEntry?>(null) }
@@ -978,6 +995,222 @@ private fun ExplorerSection(
     var pendingDelete by remember(root) { mutableStateOf<List<BrowseEntry>?>(null) }
     var moving by remember(root) { mutableStateOf<List<BrowseEntry>?>(null) }
     var previewing by remember(root) { mutableStateOf<BrowseEntry?>(null) }
+    var splittingEntry by remember(root) { mutableStateOf<BrowseEntry?>(null) }
+    // AI Folder Auto-Organize state (strictly manual trigger, never runs automatically).
+    var aiNoApiOpen by remember(root) { mutableStateOf(false) }
+    var aiProgressDetail by remember(root) { mutableStateOf<String?>(null) }
+    var aiApplying by remember(root) { mutableStateOf(false) }
+    var aiPendingPlan by remember(root) { mutableStateOf<com.xnotes.platform.AiFolderOrganizer.OrganizePlan?>(null) }
+    var aiJob by remember(root) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var aiCancel by remember(root) { mutableStateOf<java.util.concurrent.atomic.AtomicBoolean?>(null) }
+    // Google Drive 1-to-1 three-way PDF mirror sync state (always syncs full workspace root).
+    var driveNotConnectedLabel by remember(root) { mutableStateOf<String?>(null) }
+    var driveSyncRunning by remember(root) { mutableStateOf(false) }
+    var driveSyncFolderName by remember(root) { mutableStateOf<String?>(null) }
+    var driveSyncProgress by remember(root) { mutableStateOf<com.xnotes.platform.DriveFolderSyncEngine.SyncProgress?>(null) }
+    var driveSyncCancelling by remember(root) { mutableStateOf(false) }
+    var driveSyncCancel by remember(root) { mutableStateOf<java.util.concurrent.atomic.AtomicBoolean?>(null) }
+    var drivePendingPlan by remember(root) { mutableStateOf<com.xnotes.platform.DriveFolderSyncEngine.SyncPlan?>(null) }
+
+    fun executeDriveSyncPlan(plan: com.xnotes.platform.DriveFolderSyncEngine.SyncPlan, silentOnly: Boolean = false) {
+        if (driveSyncRunning || driveSyncProgress != null) return
+        driveSyncRunning = true
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        driveSyncCancel = cancelFlag
+        driveSyncCancelling = false
+        if (!silentOnly) {
+            driveSyncFolderName = plan.rootLocalName
+            driveSyncProgress = com.xnotes.platform.DriveFolderSyncEngine.SyncProgress(
+                phase = context.getString(R.string.drive_sync_title),
+                detail = plan.rootLocalName,
+                processed = 0,
+                total = plan.previewItems.size,
+                uploaded = 0,
+                downloaded = 0,
+                moved = 0,
+                conflicts = 0,
+            )
+        }
+        scope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    com.xnotes.platform.DriveFolderSyncEngine.executeSyncPlan(
+                        context = context,
+                        plan = plan,
+                        cancelled = { cancelFlag.get() },
+                        callbacks = object : com.xnotes.platform.DriveFolderSyncEngine.Callbacks {
+                            override fun onProgress(progress: com.xnotes.platform.DriveFolderSyncEngine.SyncProgress) {
+                                if (!silentOnly) {
+                                    scope.launch {
+                                        if (driveSyncCancel === cancelFlag) driveSyncProgress = progress
+                                    }
+                                }
+                            }
+
+                            override fun onLocalRenamedOrMoved(
+                                oldDocId: String,
+                                newDocId: String,
+                                oldUri: String,
+                                newUri: String,
+                                newName: String,
+                            ) {
+                                scope.launch {
+                                    editor.handleDriveLocalRename(oldUri, newUri, newName)
+                                    for (i in stack.indices) {
+                                        val (id, label) = stack[i]
+                                        val movedId = com.xnotes.core.util.DocKeys.moved(id, oldDocId, newDocId)
+                                        if (movedId != null) {
+                                            stack[i] = movedId to (if (id == oldDocId) newName else label)
+                                        }
+                                    }
+                                }
+                            }
+
+                            override fun onLocalContentUpdated(docUri: String) {
+                                scope.launch {
+                                    editor.handleDriveLocalContentUpdated(docUri)
+                                }
+                            }
+
+                            override fun onLocalDeleted(docId: String, docUri: String, isDir: Boolean) {
+                                if (isDir) {
+                                    scope.launch {
+                                        val idx = stack.indexOfFirst { it.first == docId || it.first.startsWith("$docId/") }
+                                        if (idx >= 0) {
+                                            while (stack.size > idx) stack.removeAt(stack.lastIndex)
+                                        }
+                                    }
+                                }
+                            }
+
+                            override suspend fun trashLocalItem(
+                                docId: String,
+                                parentDocId: String,
+                                name: String,
+                                isDir: Boolean,
+                            ): Boolean = editor.trashDocumentForSync(
+                                treeUri = root,
+                                docId = docId,
+                                parentDocId = parentDocId,
+                                name = name,
+                                isDir = isDir,
+                                useTrash = editor.preferences.trashDays > 0,
+                            )
+                        },
+                    )
+                }
+            } finally {
+                driveSyncRunning = false
+                driveSyncProgress = null
+                driveSyncFolderName = null
+                driveSyncCancel = null
+                driveSyncCancelling = false
+            }
+            editor.invalidateDriveSyncCaches()
+            refreshKey++
+            if (cancelFlag.get()) {
+                editor.say(context.getString(R.string.drive_sync_cancelled))
+                return@launch
+            }
+            result.onSuccess { summary ->
+                if (summary.totalChanges == 0 && summary.deferred == 0) {
+                    editor.say(context.getString(R.string.drive_sync_done_up_to_date))
+                } else if (summary.totalChanges == 0 && summary.deferred > 0) {
+                    editor.say(context.getString(R.string.drive_sync_done_deferred, summary.deferred))
+                } else {
+                    val parts = buildList {
+                        if (summary.uploaded > 0) add("↑${summary.uploaded}")
+                        if (summary.downloaded > 0) add("↓${summary.downloaded}")
+                        if (summary.moved > 0) add("⇄${summary.moved}")
+                        if (summary.renamed > 0) add("✎${summary.renamed}")
+                        if (summary.totalDeleted > 0) add("🗑${summary.totalDeleted}")
+                        if (summary.conflicts > 0) add("⚠${summary.conflicts}")
+                        if (summary.deferred > 0) add("⏭${summary.deferred} changed — sync again")
+                    }.joinToString(" · ")
+                    editor.say(context.getString(R.string.drive_sync_done_summary, parts))
+                }
+            }.onFailure { err ->
+                if (err is com.xnotes.platform.GoogleDriveApi.CancelledException) {
+                    editor.say(context.getString(R.string.drive_sync_cancelled))
+                } else if (err is com.xnotes.platform.DriveAuthManager.ReauthorizationRequiredException) {
+                    driveNotConnectedLabel = plan.rootLocalName
+                } else {
+                    editor.say(context.getString(R.string.drive_sync_failed, err.message ?: "Unknown error"))
+                }
+            }
+        }
+    }
+
+    fun triggerDriveSync(workspaceLabel: String) {
+        if (driveSyncRunning || driveSyncProgress != null || drivePendingPlan != null) return
+        val creds = com.xnotes.platform.DriveAuthManager.load(context)
+        if (!creds.isConnected) {
+            driveNotConnectedLabel = workspaceLabel
+            return
+        }
+        driveSyncRunning = true
+        val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+        driveSyncCancel = cancelFlag
+        driveSyncCancelling = false
+        driveSyncFolderName = workspaceLabel
+        driveSyncProgress = com.xnotes.platform.DriveFolderSyncEngine.SyncProgress(
+            phase = context.getString(R.string.drive_sync_preparing),
+            detail = workspaceLabel,
+            processed = 0,
+            total = 0,
+            uploaded = 0,
+            downloaded = 0,
+            moved = 0,
+            conflicts = 0,
+        )
+        scope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) {
+                    com.xnotes.platform.DriveFolderSyncEngine.prepareSyncPlan(
+                        context = context,
+                        treeUri = root,
+                        rootLocalDocId = rootDocId,
+                        rootLocalName = workspaceLabel,
+                        cancelled = { cancelFlag.get() },
+                        onProgress = { progress ->
+                            scope.launch {
+                                if (driveSyncCancel === cancelFlag) driveSyncProgress = progress
+                            }
+                        },
+                    )
+                }
+            } finally {
+                driveSyncRunning = false
+                driveSyncProgress = null
+                driveSyncFolderName = null
+                driveSyncCancel = null
+                driveSyncCancelling = false
+            }
+            if (cancelFlag.get()) {
+                editor.say(context.getString(R.string.drive_sync_cancelled))
+                return@launch
+            }
+            result.onSuccess { plan ->
+                if (!plan.hasVisibleChanges) {
+                    if (plan.hasSilentUpdates || plan.isInitialSync) {
+                        executeDriveSyncPlan(plan, silentOnly = true)
+                    } else {
+                        editor.say(context.getString(R.string.drive_sync_done_up_to_date))
+                    }
+                } else {
+                    drivePendingPlan = plan
+                }
+            }.onFailure { err ->
+                if (err is com.xnotes.platform.GoogleDriveApi.CancelledException) {
+                    editor.say(context.getString(R.string.drive_sync_cancelled))
+                } else if (err is com.xnotes.platform.DriveAuthManager.ReauthorizationRequiredException) {
+                    driveNotConnectedLabel = workspaceLabel
+                } else {
+                    editor.say(context.getString(R.string.drive_sync_failed, err.message ?: "Unknown error"))
+                }
+            }
+        }
+    }
     var opError by remember(root) { mutableStateOf<String?>(null) }
     var query by remember(root) { mutableStateOf("") }
     // Set from the sidebar: the whole tree's items carrying this colour, shown in place of the folder.
@@ -1309,8 +1542,12 @@ private fun ExplorerSection(
                 share = { callsNow.value.shareFile(it.documentUri) },
                 saveCopy = { callsNow.value.saveCopyFile(it.documentUri) },
                 exportPdf = { callsNow.value.exportFilePdf(it.documentUri) },
+                exportMarkdown = { callsNow.value.exportMarkdown(listOf(it)) },
+                aiStudy = { callsNow.value.aiStudy(listOf(it)) },
+                mcqExam = { callsNow.value.mcqExam(listOf(it), rootName ?: it.parentDocId) },
                 convert = { e -> editor.convertDocument(e.documentUri) { refreshKey++ } },
                 preview = { previewing = it },
+                openSideBySide = { splittingEntry = it },
             ),
         )
     }
@@ -1395,6 +1632,7 @@ private fun ExplorerSection(
                 null -> stringResource(R.string.nothing_to_show)
                 EntryKind.PDF -> stringResource(R.string.no_pdf_notes_here)
                 EntryKind.DOCX -> stringResource(R.string.kind_no_words)
+                EntryKind.MARKDOWN -> stringResource(R.string.kind_no_markdowns)
                 EntryKind.FOLDER -> stringResource(R.string.kind_no_folders)
                 EntryKind.NOTE -> stringResource(R.string.kind_no_notes)
                 EntryKind.CANVAS -> stringResource(R.string.kind_no_canvases)
@@ -1460,7 +1698,7 @@ private fun ExplorerSection(
                             val k = kindFilter
                             ExplorerChip(k?.let { words.kinds(it) } ?: stringResource(R.string.all_kinds), k != null, icon = XnotesIcons.filter, trailing = XnotesIcons.chevronDown, labelled = labelled) { kindOpen = true }
                             DropdownMenu(expanded = kindOpen, onDismissRequest = { kindOpen = false }) {
-                                (listOf<EntryKind?>(null) + listOf(EntryKind.NOTE, EntryKind.PDF, EntryKind.DOCX, EntryKind.CANVAS)).forEach { option ->
+                                (listOf<EntryKind?>(null) + listOf(EntryKind.NOTE, EntryKind.PDF, EntryKind.DOCX, EntryKind.MARKDOWN, EntryKind.CANVAS)).forEach { option ->
                                     ChoiceMenuItem(option == kindFilter, onClick = { kindOpen = false; kindFilter = option }) { fg ->
                                         Text(option?.let { words.kinds(it) } ?: stringResource(R.string.all_kinds), color = fg)
                                     }
@@ -1784,6 +2022,139 @@ private fun ExplorerSection(
                     }
                     Spacer(Modifier.width(8.dp))
                     ExplorerSearchField(query, { query = it }, expandedWidth = if (wide) 320.dp else (headerWidth - 188.dp).coerceAtLeast(140.dp), lift = liftNow)
+                    // Manual-only AI Folder Auto-Organize trigger (never runs automatically).
+                    val triggerAutoOrganize = {
+                        val currentList = entries.orEmpty()
+                        val filesInFolder = currentList.filterNot { it.isDir }
+                        val dirsInFolder = currentList.filter { it.isDir }
+                        if (filesInFolder.size < 2) {
+                            editor.say(context.getString(R.string.ai_organize_need_files))
+                        } else {
+                            val usableApis = prefs.aiApiConfigs.filter { it.isUsable }
+                            if (usableApis.isEmpty()) {
+                                aiNoApiOpen = true
+                            } else {
+                                val cancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+                                aiCancel = cancelFlag
+                                aiProgressDetail = context.getString(R.string.ai_analyzing_files)
+                                val folderDisplayName = stack.lastOrNull()?.second ?: rootName ?: context.getString(R.string.folder)
+                                aiJob = scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        com.xnotes.platform.AiFolderOrganizer.planWithAi(
+                                            context = context,
+                                            folderName = folderDisplayName,
+                                            files = filesInFolder,
+                                            existingFolders = dirsInFolder,
+                                            configs = usableApis,
+                                            mode = prefs.aiExecutionMode,
+                                            cancelled = { cancelFlag.get() },
+                                            listener = object : com.xnotes.platform.AiFolderOrganizer.ProgressListener {
+                                                override fun onExtracting(done: Int, total: Int) {
+                                                    val msg = context.getString(R.string.ai_analyzing_extract, done, total)
+                                                    scope.launch { if (!cancelFlag.get()) aiProgressDetail = msg }
+                                                }
+                                                override fun onCallingApi(label: String, isReview: Boolean) {
+                                                    val msg = context.getString(
+                                                        if (isReview) R.string.ai_analyzing_reviewing else R.string.ai_analyzing_calling,
+                                                        label,
+                                                    )
+                                                    scope.launch { if (!cancelFlag.get()) aiProgressDetail = msg }
+                                                }
+                                            },
+                                        )
+                                    }
+                                    aiProgressDetail = null
+                                    aiCancel = null
+                                    if (cancelFlag.get()) return@launch
+                                    result.onSuccess { plan ->
+                                        aiPendingPlan = plan
+                                    }.onFailure { err ->
+                                        val friendly = com.xnotes.platform.AiErrorClassifier.formatForUser(context, err)
+                                        editor.say(context.getString(R.string.ai_err_failed, friendly))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!showRecent && colorFilter == null && !searching) {
+                        val workspaceLabel = rootName ?: context.getString(R.string.folder)
+                        val triggerWorkspaceSync = { triggerDriveSync(workspaceLabel) }
+                        Spacer(Modifier.width(4.dp))
+                        if (wide) {
+                            Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accent.toComposeColor().copy(alpha = 0.12f))
+                                        .border(1.dp, palette.accent.toComposeColor().copy(alpha = 0.35f), CircleShape)
+                                        .clickable(onClick = triggerWorkspaceSync)
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(XnotesIcons.syncArrows, null, tint = palette.accent.toComposeColor(), modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = stringResource(R.string.drive_sync_with_drive),
+                                        color = palette.accent.toComposeColor(),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.accent.toComposeColor().copy(alpha = 0.12f))
+                                        .border(1.dp, palette.accent.toComposeColor().copy(alpha = 0.35f), CircleShape)
+                                        .clickable(onClick = triggerAutoOrganize)
+                                        .padding(horizontal = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(XnotesIcons.sparkles, null, tint = palette.accent.toComposeColor(), modifier = Modifier.size(16.dp))
+                                    Text(
+                                        text = stringResource(R.string.ai_auto_organize),
+                                        color = palette.accent.toComposeColor(),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else {
+                            Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
+                                ExplorerIcon(
+                                    icon = XnotesIcons.syncArrows,
+                                    desc = stringResource(R.string.drive_sync_with_drive),
+                                    tint = palette.accent.toComposeColor(),
+                                    onClick = triggerWorkspaceSync,
+                                )
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
+                                ExplorerIcon(
+                                    icon = XnotesIcons.sparkles,
+                                    desc = stringResource(R.string.ai_auto_organize),
+                                    tint = palette.accent.toComposeColor(),
+                                    onClick = triggerAutoOrganize,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
+                        ExplorerIcon(
+                            icon = XnotesIcons.mcqExam,
+                            desc = stringResource(R.string.mcq_hub_action),
+                            tint = palette.accent.toComposeColor(),
+                            onClick = calls.openMcqHub,
+                        )
+                    }
                     Spacer(Modifier.width(4.dp))
                     Box(Modifier.floatingBacking(liftNow, CircleShape, floatFill, floatEdge)) {
                         ExplorerIcon(
@@ -1818,6 +2189,11 @@ private fun ExplorerSection(
                         ExplorerIcon(XnotesIcons.more, stringResource(R.string.more)) { moreOpen = true }
                         DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }) {
                             NewItemMenuItems({ moreOpen = false }, onCreateMode, calls.importPdf)
+                            if (!showRecent && colorFilter == null && !searching) {
+                                val workspaceLabel = rootName ?: context.getString(R.string.folder)
+                                MenuItem(stringResource(R.string.drive_sync_with_drive), XnotesIcons.syncArrows, onClick = { moreOpen = false; triggerDriveSync(workspaceLabel) })
+                                MenuItem(stringResource(R.string.ai_auto_organize), XnotesIcons.sparkles, onClick = { moreOpen = false; triggerAutoOrganize() })
+                            }
                             MenuDivider()
                             clipboard?.let { clip ->
                                 MenuItem(pluralStringResource(R.plurals.paste_items_here, clip.entries.size, clip.entries.size), XnotesIcons.paste, onClick = { moreOpen = false; paste(clip) })
@@ -1839,6 +2215,18 @@ private fun ExplorerSection(
                     if (selection.size == 1) ExplorerIcon(XnotesIcons.edit, stringResource(R.string.rename), fg) { renaming = selection.first(); selection.clear() }
                     val pair = files.map { it.documentUri }.distinct().takeIf { it.size == 2 && files.size == selection.size }
                     if (pair != null) ExplorerIcon(XnotesIcons.split, stringResource(R.string.open_side_by_side), fg) { selection.clear(); calls.openSplit(pair[0], pair[1]) }
+                    if (files.isNotEmpty() && files.size == selection.size) {
+                        ExplorerIcon(XnotesIcons.mcqExam, stringResource(R.string.mcq_exam_action), fg) {
+                            val picked = files.toList()
+                            selection.clear()
+                            calls.mcqExam(picked, rootName ?: context.getString(R.string.folder))
+                        }
+                        ExplorerIcon(XnotesIcons.sparkles, stringResource(R.string.study_action), fg) {
+                            val picked = files.toList()
+                            selection.clear()
+                            calls.aiStudy(picked)
+                        }
+                    }
                     ExplorerIcon(XnotesIcons.moveToFolder, stringResource(R.string.move_to_folder), fg) { moving = selection.toList() }
                     ExplorerIcon(XnotesIcons.copy, stringResource(R.string.copy), fg) { clipboard = ClipItem(selection.toList(), false); selection.clear() }
                     SelectionDivider()
@@ -1857,6 +2245,7 @@ private fun ExplorerSection(
                                 val one = selection.singleOrNull()
                                 if (one != null && !one.isDir) {
                                     MenuItem(stringResource(R.string.preview), XnotesIcons.eye, onClick = { moreOpen = false; selection.clear(); previewing = one })
+                                    MenuItem(stringResource(R.string.open_side_by_side), XnotesIcons.split, onClick = { moreOpen = false; selection.clear(); splittingEntry = one })
                                 }
                                 MenuItem(stringResource(R.string.cut), XnotesIcons.cut, onClick = {
                                     moreOpen = false
@@ -1889,6 +2278,9 @@ private fun ExplorerSection(
                                 if (one != null && !one.isDir) {
                                     MenuItem(stringResource(R.string.save_copy_ellipsis), XnotesIcons.save, onClick = { moreOpen = false; selection.clear(); calls.saveCopyFile(one.documentUri) })
                                     MenuItem(stringResource(R.string.export_pdf), XnotesIcons.pdfFile, onClick = { moreOpen = false; selection.clear(); calls.exportFilePdf(one.documentUri) })
+                                    MenuItem(stringResource(R.string.md_export_action), XnotesIcons.exportDoc, onClick = { moreOpen = false; selection.clear(); calls.exportMarkdown(listOf(one)) })
+                                    MenuItem(stringResource(R.string.study_action), XnotesIcons.sparkles, onClick = { moreOpen = false; selection.clear(); calls.aiStudy(listOf(one)) })
+                                    MenuItem(stringResource(R.string.mcq_exam_action), XnotesIcons.mcqExam, onClick = { moreOpen = false; selection.clear(); calls.mcqExam(listOf(one), rootName ?: context.getString(R.string.folder)) })
                                     convertLabel(one)?.let { label ->
                                         MenuItem(stringResource(label), XnotesIcons.exportDoc, onClick = {
                                             moreOpen = false
@@ -1896,6 +2288,21 @@ private fun ExplorerSection(
                                             editor.convertDocument(one.documentUri) { refreshKey++ }
                                         })
                                     }
+                                }
+                                // Multiple non-directory files can be merged directly into one Markdown (.md) document or studied together.
+                                if (files.size >= 2 && files.size == selection.size) {
+                                    MenuItem(stringResource(R.string.md_merge_action), XnotesIcons.exportDoc, onClick = {
+                                        moreOpen = false
+                                        val picked = files.toList()
+                                        selection.clear()
+                                        calls.exportMarkdown(picked)
+                                    })
+                                    MenuItem(stringResource(R.string.study_action), XnotesIcons.sparkles, onClick = {
+                                        moreOpen = false
+                                        val picked = files.toList()
+                                        selection.clear()
+                                        calls.aiStudy(picked)
+                                    })
                                 }
                                 // Notes and PDFs merge: a canvas has no pages, a folder no one order.
                                 val notes = selection.filter { !it.isDir && com.xnotes.core.util.DocumentKind.ofName(it.name).let { k -> k == com.xnotes.core.util.DocumentKind.NOTE || k == com.xnotes.core.util.DocumentKind.PDF } }
@@ -1930,27 +2337,34 @@ private fun ExplorerSection(
     // where the target folder is known. Cancelling keeps whatever already landed.
     val pendingImports = editor.pendingImports
     if (pendingImports.isNotEmpty() && !editor.importing) {
-        // Asked once for all of them: each stays a PDF, or each becomes a note.
+        // Asked once for PDFs only: each stays a PDF, or each becomes a note.
+        // Word (.docx) and Markdown (.md) batches import directly without asking "Import N PDFs".
+        val hasPdf = pendingImports.any { !it.docx && !it.markdown }
         val allDocx = pendingImports.all { it.docx }
+        val allMarkdown = pendingImports.all { it.markdown }
+        val pdfCount = pendingImports.count { !it.docx && !it.markdown }
         fun land(asPdf: Boolean) {
             scope.launch {
                 val n = editor.commitImportsAsync(root, currentDocId, asPdf)
                 refreshKey++
                 if (n > 0) {
-                    editor.message = context.resources.getQuantityString(R.plurals.imported_pdfs, n, n)
+                    editor.message = when {
+                        allMarkdown -> context.resources.getQuantityString(R.plurals.imported_markdown_files, n, n)
+                        !pendingImports.any { it.markdown } -> context.resources.getQuantityString(R.plurals.imported_pdfs, n, n)
+                        else -> context.resources.getQuantityString(R.plurals.imported_files, n, n)
+                    }
                 } else if (allDocx && !editor.wasImportCancelled()) {
                     editor.message = context.getString(R.string.err_convert_docx)
                 }
             }
         }
-        // If all queued files are Word (.docx) documents, convert straight to real PDF copies without asking.
-        if (allDocx) {
+        if (!hasPdf) {
             LaunchedEffect(pendingImports) { land(asPdf = true) }
         } else if (prefs.importPdfAs != "ask") {
             LaunchedEffect(pendingImports) { land(asPdf = prefs.importPdfAs == "pdf") }
         } else {
             SheetDialog(
-                title = pluralStringResource(R.plurals.import_pdfs_title, pendingImports.size, pendingImports.size),
+                title = pluralStringResource(R.plurals.import_pdfs_title, pdfCount, pdfCount),
                 onDismiss = { editor.requestImports(emptyList()) },
                 foot = {
                     DialogButtons {
@@ -2141,6 +2555,124 @@ private fun ExplorerSection(
     }
 
     previewing?.let { e -> FilePreviewDialog(body, e, pathText.takeIf { !flat }, previewActions(e)) { previewing = null } }
+    if (aiNoApiOpen) {
+        AiNoApiDialog(
+            onOpenSettings = {
+                aiNoApiOpen = false
+                onOpenPreferences()
+            },
+            onOfflineFallback = {
+                aiNoApiOpen = false
+                val currentList = entries.orEmpty()
+                val filesInFolder = currentList.filterNot { it.isDir }
+                val dirsInFolder = currentList.filter { it.isDir }
+                if (filesInFolder.size < 2) {
+                    editor.say(context.getString(R.string.ai_organize_need_files))
+                } else {
+                    aiPendingPlan = com.xnotes.platform.AiFolderOrganizer.planOfflineByFilename(filesInFolder, dirsInFolder)
+                }
+            },
+            onDismiss = { aiNoApiOpen = false },
+        )
+    }
+    aiProgressDetail?.let { detail ->
+        ProgressDialog(
+            title = stringResource(R.string.ai_analyzing_files),
+            detail = detail,
+            dismissOnClickOutside = false,
+            keepScreenOn = true,
+            onCancel = {
+                aiCancel?.set(true)
+                com.xnotes.platform.AiClient.abortActiveRequest()
+                aiJob?.cancel()
+                aiProgressDetail = null
+                aiCancel = null
+            },
+        )
+    }
+    if (aiApplying) {
+        ProgressDialog(
+            title = stringResource(R.string.ai_applying_moves),
+            detail = stringResource(R.string.may_take_moment),
+            dismissOnClickOutside = false,
+            keepScreenOn = true,
+            onCancel = null,
+        )
+    }
+    aiPendingPlan?.let { plan ->
+        AiOrganizePreviewDialog(
+            plan = plan,
+            onConfirm = {
+                aiPendingPlan = null
+                aiApplying = true
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        com.xnotes.platform.AiFolderOrganizer.applyPlan(editor, root, currentDocId, plan)
+                    }
+                    aiApplying = false
+                    refreshKey++
+                    editor.say(
+                        if (res.movedFiles == res.totalFiles) {
+                            context.getString(R.string.ai_organize_done, res.movedFiles, res.foldersUsed)
+                        } else {
+                            context.getString(R.string.ai_organize_partial, res.movedFiles, res.totalFiles)
+                        },
+                    )
+                }
+            },
+            onDismiss = { aiPendingPlan = null },
+        )
+    }
+    splittingEntry?.let { e ->
+        BackstageSplitDialog(
+            entry = e,
+            editor = editor,
+            onSameFile = {
+                splittingEntry = null
+                calls.openSplit(e.documentUri, e.documentUri)
+            },
+            onPickSecond = { secondUri ->
+                splittingEntry = null
+                calls.openSplit(e.documentUri, secondUri)
+            },
+            onDismiss = { splittingEntry = null },
+        )
+    }
+
+    driveNotConnectedLabel?.let { label ->
+        DriveNotConnectedDialog(
+            onOpenSettings = {
+                driveNotConnectedLabel = null
+                onOpenPreferences()
+            },
+            onConnectedAndSync = {
+                driveNotConnectedLabel = null
+                triggerDriveSync(label)
+            },
+            onDismiss = { driveNotConnectedLabel = null },
+        )
+    }
+    drivePendingPlan?.let { plan ->
+        DriveSyncPreviewDialog(
+            plan = plan,
+            onConfirm = { filteredPlan ->
+                drivePendingPlan = null
+                executeDriveSyncPlan(filteredPlan)
+            },
+            onDismiss = { drivePendingPlan = null },
+        )
+    }
+    driveSyncProgress?.let { progress ->
+        DriveSyncProgressDialog(
+            folderName = driveSyncFolderName.orEmpty(),
+            progress = progress,
+            cancelling = driveSyncCancelling,
+            onCancel = {
+                driveSyncCancelling = true
+                driveSyncCancel?.set(true)
+            },
+        )
+    }
 
     pendingDelete?.let { targets ->
         SheetDialog(
@@ -2295,6 +2827,9 @@ internal fun EntryMenu(
     onShare: (() -> Unit)? = null,
     onSaveCopy: (() -> Unit)? = null,
     onExportPdf: (() -> Unit)? = null,
+    onExportMarkdown: (() -> Unit)? = null,
+    onAiStudy: (() -> Unit)? = null,
+    onMcqExam: (() -> Unit)? = null,
     convertLabel: Int? = null,
     onConvert: (() -> Unit)? = null,
     onColor: ((Rgba?) -> Unit)? = null,
@@ -2305,6 +2840,7 @@ internal fun EntryMenu(
     onNameColor: (() -> Unit)? = null,
     onMoveTo: (() -> Unit)? = null,
     onPreview: (() -> Unit)? = null,
+    onOpenSideBySide: (() -> Unit)? = null,
     deleteLabel: String = stringResource(R.string.delete),
 ) {
     val palette = LocalPalette.current
@@ -2317,6 +2853,7 @@ internal fun EntryMenu(
             ColorCodeMenuContent({ showColors = false }) { c -> onDismiss(); onColor?.invoke(c) }
         } else {
             if (onPreview != null) MenuItem(stringResource(R.string.preview), XnotesIcons.eye, onClick = { onDismiss(); onPreview() })
+            if (onOpenSideBySide != null) MenuItem(stringResource(R.string.open_side_by_side), XnotesIcons.split, onClick = { onDismiss(); onOpenSideBySide() })
             MenuItem(stringResource(R.string.rename), XnotesIcons.edit, onClick = { onDismiss(); onRename?.invoke() })
             if (onMoveTo != null) MenuItem(stringResource(R.string.move_to_folder_ellipsis), XnotesIcons.moveToFolder, onClick = { onDismiss(); onMoveTo() })
             MenuItem(stringResource(R.string.copy), XnotesIcons.copy, onClick = { onDismiss(); onCopy?.invoke() })
@@ -2335,6 +2872,15 @@ internal fun EntryMenu(
                 MenuItem(stringResource(R.string.share), XnotesIcons.share, onClick = { onDismiss(); onShare() })
                 MenuItem(stringResource(R.string.save_copy_ellipsis), XnotesIcons.save, onClick = { onDismiss(); onSaveCopy?.invoke() })
                 MenuItem(stringResource(R.string.export_pdf), XnotesIcons.pdfFile, onClick = { onDismiss(); onExportPdf?.invoke() })
+                if (onExportMarkdown != null) {
+                    MenuItem(stringResource(R.string.md_export_action), XnotesIcons.exportDoc, onClick = { onDismiss(); onExportMarkdown() })
+                }
+                if (onAiStudy != null) {
+                    MenuItem(stringResource(R.string.study_action), XnotesIcons.sparkles, onClick = { onDismiss(); onAiStudy() })
+                }
+                if (onMcqExam != null) {
+                    MenuItem(stringResource(R.string.mcq_exam_action), XnotesIcons.mcqExam, onClick = { onDismiss(); onMcqExam() })
+                }
                 if (convertLabel != null) MenuItem(stringResource(convertLabel), XnotesIcons.exportDoc, onClick = { onDismiss(); onConvert?.invoke() })
             }
         }

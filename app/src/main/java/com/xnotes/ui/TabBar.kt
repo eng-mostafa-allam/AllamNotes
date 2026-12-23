@@ -482,6 +482,7 @@ private fun kindIcon(kind: DocumentKind): ImageVector = when (kind) {
     DocumentKind.CANVAS -> XnotesIcons.canvas
     DocumentKind.PDF -> XnotesIcons.pdf
     DocumentKind.DOCX -> XnotesIcons.word
+    DocumentKind.MARKDOWN -> XnotesIcons.markdown
     DocumentKind.NOTE -> XnotesIcons.file
 }
 

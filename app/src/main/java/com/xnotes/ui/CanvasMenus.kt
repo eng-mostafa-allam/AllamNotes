@@ -1,12 +1,20 @@
 package com.xnotes.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -38,6 +46,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
@@ -180,6 +189,80 @@ interface SelectionMenuHost : SwatchHost {
 }
 
 /**
+ * Host contract for the smart floating Lasso quick-action icon shown briefly (~2.5s) after
+ * drawing a freehand closed loop around existing strokes/items.
+ */
+interface LoopLassoHost {
+    val loopLassoPrompt: com.xnotes.canvas.LoopLassoPrompt?
+    fun acceptLoopLasso()
+    fun dismissLoopLasso()
+}
+
+/**
+ * Compact floating icon-only button (dashed Lasso icon, zero text) anchored just outside the
+ * upper corner of a freshly drawn freehand closed loop, clamped strictly inside the canvas bounds.
+ * Tapping converts the circle immediately into a Lasso selection of everything inside it;
+ * ignoring it or touching the canvas hides it immediately and leaves the circle intact as ink.
+ */
+@Composable
+fun LoopLassoButton(host: LoopLassoHost) {
+    val prompt = host.loopLassoPrompt ?: return
+    val palette = LocalPalette.current
+    val density = LocalDensity.current
+    val btnSizeDp = 38.dp
+    val btnPx = with(density) { btnSizeDp.toPx() }
+    val gapPx = with(density) { 8.dp.toPx() }
+    val marginPx = with(density) { 8.dp.toPx() }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val maxW = constraints.maxWidth.toFloat()
+        val maxH = constraints.maxHeight.toFloat()
+        val rect = prompt.boundsViewport
+
+        // Prefer outside the top-right corner of the circle; fall back to top-left or clamped bounds.
+        val rightCandidate = rect.right.toFloat() + gapPx
+        val leftCandidate = rect.left.toFloat() - btnPx - gapPx
+        val rawX = when {
+            rightCandidate + btnPx + marginPx <= maxW -> rightCandidate
+            leftCandidate >= marginPx -> leftCandidate
+            else -> rect.right.toFloat() - btnPx
+        }
+        val maxX = (maxW - btnPx - marginPx).coerceAtLeast(marginPx)
+        val xPx = rawX.coerceIn(marginPx, maxX)
+
+        // Prefer outside the top edge; flip below if too close to the top edge of the viewport.
+        val topCandidate = rect.top.toFloat() - btnPx - gapPx
+        val bottomCandidate = rect.bottom.toFloat() + gapPx
+        val rawY = if (topCandidate >= marginPx) topCandidate else bottomCandidate
+        val maxY = (maxH - btnPx - marginPx).coerceAtLeast(marginPx)
+        val yPx = rawY.coerceIn(marginPx, maxY)
+
+        val xDp = with(density) { xPx.toDp() }
+        val yDp = with(density) { yPx.toDp() }
+
+        Box(
+            modifier = Modifier
+                .offset(xDp, yDp)
+                .size(btnSizeDp)
+                .shadow(6.dp, CircleShape, clip = false)
+                .clip(CircleShape)
+                .background(palette.surface.toComposeColor())
+                .border(1.25.dp, palette.accent.toComposeColor().copy(alpha = 0.85f), CircleShape)
+                .clickable(onClick = { host.acceptLoopLasso() })
+                .semantics { contentDescription = "Lasso" },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = XnotesIcons.lasso,
+                contentDescription = stringResource(R.string.tool_lasso),
+                tint = palette.accent.toComposeColor(),
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+/**
  * Floating action bar shown above a settled selection (spec-adjacent): delete,
  * cut, copy, arrange, duplicate, and an overflow menu for the rest.
  * Hidden while moving/resizing. Rotation is not here: everything the bar can be
@@ -191,6 +274,7 @@ fun SelectionMenu(
     onSaveAudio: ((com.xnotes.core.model.AudioItem) -> Unit)? = null,
     onShareAudio: ((com.xnotes.core.model.AudioItem) -> Unit)? = null,
     onShareImage: ((java.io.File) -> Unit)? = null,
+    onAskAi: (() -> Unit)? = null,
 ) {
     val rect = host.selectionMenuRect ?: return
     val palette = LocalPalette.current
@@ -204,19 +288,24 @@ fun SelectionMenu(
     val audio = host.selectedAudio()
     val crops = host.canCropSelection()
     val textBox = host.selectedTextBox()
+    val askAiSlot = if (onAskAi != null) 1 else 0
     val barHeightPx = with(density) { 48.dp.toPx() }
-    val barWidthPx = with(density) { ((6 + (if (audio != null) 1 else 0) + (if (crops) 1 else 0) + (if (textBox != null) 2 else 0)) * 46 + 8).dp.toPx() }
+    val barWidthPx = with(density) { ((6 + askAiSlot + (if (audio != null) 1 else 0) + (if (crops) 1 else 0) + (if (textBox != null) 2 else 0)) * 46 + 8).dp.toPx() }
     val gap = with(density) { 10.dp.toPx() }
+    val margin = with(density) { 8.dp.toPx() }
     val centerX = ((rect.left + rect.right) / 2.0).toFloat()
-    val xPx = (centerX - barWidthPx / 2f).coerceAtLeast(with(density) { 8.dp.toPx() })
     val barAbove = rect.top.toFloat() - barHeightPx - gap > 0f
     val yPx = if (barAbove) {
         rect.top.toFloat() - barHeightPx - gap
     } else {
         rect.bottom.toFloat() + gap
     }
-    val xDp = with(density) { xPx.toDp() }
-    val yDp = with(density) { yPx.toDp() }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val maxX = (constraints.maxWidth.toFloat() - barWidthPx - margin).coerceAtLeast(margin)
+        val xPx = (centerX - barWidthPx / 2f).coerceIn(margin, maxX)
+        val xDp = with(density) { xPx.toDp() }
+        val yDp = with(density) { yPx.toDp() }
 
     CompositionLocalProvider(LocalTipSide provides tipSideFor(barAbove)) {
         Row(
@@ -225,6 +314,14 @@ fun SelectionMenu(
                 .floatingBar()
                 .padding(horizontal = BAR_END),
         ) {
+            if (onAskAi != null) {
+                ActionIcon(
+                    icon = XnotesIcons.sparkles,
+                    desc = stringResource(R.string.ask_ai),
+                    tintOverride = palette.accent.toComposeColor(),
+                    onClick = onAskAi,
+                )
+            }
             if (audio != null) {
                 val playing = AudioPlayback.session?.let { it.item === audio && it.playing } == true
                 ActionIcon(if (playing) XnotesIcons.pause else XnotesIcons.play, stringResource(if (playing) R.string.audio_pause else R.string.audio_play)) { host.playSelectedAudio() }
@@ -313,6 +410,7 @@ fun SelectionMenu(
                 }
             }
         }
+    }
     }
 }
 
@@ -508,60 +606,109 @@ private fun MatchDot(outline: Rgba, selected: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** Host contract shared by [Editor] and [InfiniteEditor] for the screenshot tool's floating bar. */
+interface ScreenshotMenuHost {
+    /** Viewport-space bounds of the frozen screenshot capture rectangle, or null when hidden. */
+    val screenshotMenu: com.xnotes.core.geometry.Rect?
+    fun copyScreenshotAsImage()
+    fun duplicateScreenshot()
+    fun screenshotImageForShare(): java.io.File?
+}
+
 /**
- * The screenshot tool's floating actions, shown above the frozen capture rectangle: copy the region
- * as an image, place a copy of it beside the capture, or share it.
+ * The screenshot tool's floating actions, shown above the frozen capture rectangle: Ask AI, copy
+ * the region as an image, place a copy of it beside the capture, or share it.
  */
 @Composable
-fun ScreenshotMenu(editor: Editor, onShare: (java.io.File) -> Unit) {
+fun ScreenshotMenu(
+    editor: ScreenshotMenuHost,
+    onShare: (java.io.File) -> Unit,
+    onAskAi: (() -> Unit)? = null,
+) {
     val rect = editor.screenshotMenu ?: return
     val palette = LocalPalette.current
     val density = LocalDensity.current
 
-    val barHeightPx = with(density) { 44.dp.toPx() }
-    val barWidthPx = with(density) { 270.dp.toPx() }
+    val barHeightPx = with(density) { 46.dp.toPx() }
+    val barWidthPx = with(density) { (if (onAskAi != null) 388.dp else 270.dp).toPx() }
     val gap = with(density) { 10.dp.toPx() }
+    val margin = with(density) { 8.dp.toPx() }
     val centerX = ((rect.left + rect.right) / 2.0).toFloat()
-    val xPx = (centerX - barWidthPx / 2f).coerceAtLeast(with(density) { 8.dp.toPx() })
     val yPx = if (rect.top.toFloat() - barHeightPx - gap > 0f) {
         rect.top.toFloat() - barHeightPx - gap
     } else {
         rect.bottom.toFloat() + gap
     }
-    Row(
-        modifier = Modifier
-            .offset(with(density) { xPx.toDp() }, with(density) { yPx.toDp() })
-            .floatingBar()
-            .padding(horizontal = BAR_END),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val maxX = (constraints.maxWidth.toFloat() - barWidthPx - margin).coerceAtLeast(margin)
+        val xPx = (centerX - barWidthPx / 2f).coerceIn(margin, maxX)
         Row(
-            Modifier.clickable { editor.copyScreenshotAsImage() }.padding(horizontal = 14.dp, vertical = 11.dp),
+            modifier = Modifier
+                .offset(with(density) { xPx.toDp() }, with(density) { yPx.toDp() })
+                .floatingBar()
+                .padding(horizontal = BAR_END),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                XnotesIcons.copy,
-                contentDescription = stringResource(R.string.copy_as_image),
-                tint = palette.text.toComposeColor(),
-                modifier = Modifier.size(20.dp),
-            )
-            Text(
-                stringResource(R.string.copy_as_image),
-                color = palette.text.toComposeColor(),
-                fontSize = 14.sp,
-                modifier = Modifier.padding(start = 8.dp),
-            )
+            if (onAskAi != null) {
+                Row(
+                    Modifier.clickable(onClick = onAskAi).padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        XnotesIcons.sparkles,
+                        contentDescription = stringResource(R.string.ask_ai),
+                        tint = palette.accent.toComposeColor(),
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Text(
+                        stringResource(R.string.ask_ai),
+                        color = palette.accent.toComposeColor(),
+                        fontSize = 13.5.sp,
+                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(start = 6.dp),
+                    )
+                }
+                Box(Modifier.width(1.dp).height(24.dp).background(palette.border.toComposeColor()))
+            }
+            Row(
+                Modifier.clickable { editor.copyScreenshotAsImage() }.padding(horizontal = 12.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    XnotesIcons.copy,
+                    contentDescription = stringResource(R.string.copy_as_image),
+                    tint = palette.text.toComposeColor(),
+                    modifier = Modifier.size(19.dp),
+                )
+                Text(
+                    stringResource(R.string.copy_as_image),
+                    color = palette.text.toComposeColor(),
+                    fontSize = 13.5.sp,
+                    maxLines = 1,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+            Box(Modifier.width(1.dp).height(24.dp).background(palette.border.toComposeColor()))
+            ActionIcon(XnotesIcons.duplicate, stringResource(R.string.duplicate)) { editor.duplicateScreenshot() }
+            ActionIcon(XnotesIcons.share, stringResource(R.string.share)) { editor.screenshotImageForShare()?.let(onShare) }
         }
-        Box(Modifier.width(1.dp).height(24.dp).background(palette.border.toComposeColor()))
-        ActionIcon(XnotesIcons.duplicate, stringResource(R.string.duplicate)) { editor.duplicateScreenshot() }
-        ActionIcon(XnotesIcons.share, stringResource(R.string.share)) { editor.screenshotImageForShare()?.let(onShare) }
     }
 }
 
 @Composable
-private fun ActionIcon(icon: ImageVector, desc: String, enabled: Boolean = true, shortcut: String? = null, onClick: () -> Unit) {
+private fun ActionIcon(
+    icon: ImageVector,
+    desc: String,
+    enabled: Boolean = true,
+    shortcut: String? = null,
+    tintOverride: Color? = null,
+    onClick: () -> Unit,
+) {
     val palette = LocalPalette.current
-    val tint = palette.text.toComposeColor().let { if (enabled) it else it.copy(alpha = 0.35f) }
+    val baseTint = tintOverride ?: palette.text.toComposeColor()
+    val tint = if (enabled) baseTint else baseTint.copy(alpha = 0.35f)
     Tooltip(desc, shortcut = shortcut) {
         IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(46.dp)) {
             Icon(icon, contentDescription = desc, tint = tint, modifier = Modifier.size(22.dp))

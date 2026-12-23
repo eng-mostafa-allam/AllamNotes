@@ -247,6 +247,11 @@ class OpenTabs internal constructor(private val app: Editor) {
 
     /** Opens [first] and [second] side by side, as a split pair; [only], with tabs off, closes every other tab. */
     fun openPair(first: String, second: String, only: Boolean = false) {
+        if (app.isSameDocument(first, second)) {
+            openSameFile(first, only = only)
+            return
+        }
+        if (app.isSameFileSplit) app.detachSameFileMirror()
         val a = tabFor(first) ?: newTab(first, app.displayNameOf(first) ?: "Document")
         val b = tabFor(second) ?: newTab(second, app.displayNameOf(second) ?: "Document")
         var s = strip
@@ -260,8 +265,64 @@ class OpenTabs internal constructor(private val app: Editor) {
         change(capped(s)) { leaveHomeFor(a.id) }
     }
 
+    /** Opens [uri] and mirrors it side-by-side with itself in real-time sync. */
+    fun openSameFile(uri: String, only: Boolean = false) {
+        if (app.isSameFileSplit) app.detachSameFileMirror()
+        val a = tabFor(uri) ?: newTab(uri, app.displayNameOf(uri) ?: "Document")
+        var s = strip
+        if (a.id !in s) s = s.open(a.id) else s = s.select(a.id)
+        s.mateOf(a.id)?.let { s = s.separate(a.id) }
+        if (only) s = s.close(s.order.filter { it != a.id && closesUnasked(it) })
+        resting = false
+        change(capped(s)) {
+            leaveHomeFor(a.id)
+            if (!home && app.noteOpen && !app.canvasOpen) app.attachSameFileMirror()
+        }
+    }
+
+    /** Opens the currently open primary document side-by-side with itself in live real-time sync. */
+    fun openSameFileSplit() {
+        val currentA = strip.a
+        if (strip.b != null && currentA != null) {
+            change(strip.separate(strip.b!!).select(currentA)) {
+                if (app.noteOpen && !app.canvasOpen) app.attachSameFileMirror()
+            }
+        } else if (app.noteOpen && !app.canvasOpen) {
+            app.attachSameFileMirror()
+        }
+    }
+
+    /** Opens the file at [uri] in the second pane alongside the current primary document (or same-file mirror if identical). */
+    fun openInSecondPane(uri: String) {
+        val primaryUri = app.shownUri ?: strip.a?.let { tabs[it]?.uri }
+        if (primaryUri != null && app.isSameDocument(primaryUri, uri)) {
+            openSameFileSplit()
+            return
+        }
+        if (app.isSameFileSplit) app.detachSameFileMirror()
+        val firstId = strip.a
+        if (firstId == null) {
+            open(uri)
+            return
+        }
+        val b = tabFor(uri) ?: newTab(uri, app.displayNameOf(uri) ?: "Document")
+        var s = strip
+        if (b.id !in s) s = s.copy(order = s.order + b.id)
+        s.mateOf(firstId)?.let { s = s.separate(firstId) }
+        s.mateOf(b.id)?.let { s = s.separate(b.id) }
+        s = s.select(firstId).join(b.id, right = true)
+        resting = false
+        change(capped(s)) { leaveHomeFor(firstId) }
+    }
+
     /** Opens the file at [uri] beside the tab on screen. */
     fun openBeside(uri: String) {
+        val primaryUri = app.shownUri ?: strip.a?.let { tabs[it]?.uri }
+        if (primaryUri != null && app.isSameDocument(primaryUri, uri)) {
+            openSameFileSplit()
+            return
+        }
+        if (app.isSameFileSplit) app.detachSameFileMirror()
         val tab = tabFor(uri) ?: newTab(uri, app.displayNameOf(uri) ?: "Document")
         val s = if (tab.id in strip) strip else strip.copy(order = strip.order + tab.id)
         resting = false
@@ -341,6 +402,7 @@ class OpenTabs internal constructor(private val app: Editor) {
         val first = s.a
         val second = s.b
         if (resting || first == null) {
+            if (app.isSameFileSplit) app.detachSameFileMirror()
             app.secondary?.let { parkIn(it); it.leavePane(); app.releaseSecondary() }
             parkIn(app)
             app.leavePane()
@@ -349,6 +411,10 @@ class OpenTabs internal constructor(private val app: Editor) {
             rest()
             fitBudget()
             return
+        }
+        // Detach same-file mirror whenever primary switches tabs or a real second tab is requested.
+        if (app.isSameFileSplit && (second != null || inPane[Pane.PRIMARY] != first)) {
+            app.detachSameFileMirror()
         }
         // A tab crossing to the other pane is set aside before either takes theirs.
         app.secondary?.let { sec ->
@@ -363,12 +429,14 @@ class OpenTabs internal constructor(private val app: Editor) {
             true -> Unit
         }
         if (second == null) {
-            app.secondary?.let { sec ->
-                parkIn(sec)
-                sec.leavePane()
-                app.releaseSecondary()
+            if (!app.isSameFileSplit) {
+                app.secondary?.let { sec ->
+                    parkIn(sec)
+                    sec.leavePane()
+                    app.releaseSecondary()
+                }
+                app.focusPane(Pane.PRIMARY)
             }
-            app.focusPane(Pane.PRIMARY)
         } else {
             when (bring(app.secondaryPane(), second)) {
                 false -> return realizeAgain()
@@ -626,19 +694,65 @@ class OpenTabs internal constructor(private val app: Editor) {
         change(strip.close(ids))
     }
 
-    /** A file moved from [old] to [new], renamed [name] when it was: its tab and its document follow it. */
+    /** A file or folder moved from [old] to [new], renamed [name] when it was: matching & descendant tabs follow it. */
     internal fun moved(old: String, new: String, name: String?) {
         for (tab in tabs.values) {
             val uri = tab.uri ?: continue
-            if (uri != old && !app.isSameDocument(uri, old)) continue
-            tab.uri = new
-            name?.let { tab.name = it }
-            if (tab.id in heldPdfs) heldPdfs[tab.id] = new
+            val exact = uri == old || app.isSameDocument(uri, old)
+            val nextUri = if (exact) new else app.followDescendantUri(uri, old, new) ?: continue
+            val nextName = if (exact) name else null
+            tab.uri = nextUri
+            nextName?.let { tab.name = it }
+            if (tab.id in heldPdfs) heldPdfs[tab.id] = nextUri
             when (val p = tab.parked) {
-                is ParkedNote -> { p.document.path = new; name?.let { p.document.displayName = it } }
-                is ParkedCanvas -> { p.document.path = new; name?.let { p.document.displayName = it } }
-                null -> paneOf(tab.id)?.followMove(uri, new, name)
+                is ParkedNote -> { p.document.path = nextUri; nextName?.let { p.document.displayName = it } }
+                is ParkedCanvas -> { p.document.path = nextUri; nextName?.let { p.document.displayName = it } }
+                null -> paneOf(tab.id)?.followMove(uri, nextUri, nextName)
             }
+        }
+    }
+
+    /**
+     * A file's binary bytes were updated externally (e.g. Google Drive sync download):
+     * unload any parked copy, clear stale sessions, and detach/reload any pane showing it
+     * (including Split View / same-file mirror) so stale PdfSource or autosave never overwrites it.
+     */
+    internal fun contentReplaced(uri: String) {
+        val matches: (String) -> Boolean = { candidate -> candidate == uri || app.isSameDocument(candidate, uri) }
+        val matchingTabs = tabs.values.filter { t -> t.uri?.let(matches) == true }
+        var needsReopen = false
+        for (tab in matchingTabs) {
+            heldPdfs.remove(tab.id)
+            tab.parked?.let { p ->
+                tab.parked = null
+                when (p) {
+                    is ParkedNote -> { p.document.dirty = false; p.document.path = null }
+                    is ParkedCanvas -> { p.document.dirty = false; p.document.path = null }
+                }
+                app.dropParked(p)
+            }
+            if (tab.session) {
+                tab.session = false
+                app.dropTabSession(tab.id)
+            }
+            val pane = paneOf(tab.id)
+            if (pane != null) {
+                if (app.isSameFileSplit && pane === app) app.detachSameFileMirror()
+                pane.forgetFile(matches)
+                inPane.remove(pane.pane)
+                needsReopen = true
+            }
+        }
+        for (pane in listOfNotNull(app, app.secondary)) {
+            if (pane.shownUri?.let(matches) == true) {
+                if (app.isSameFileSplit) app.detachSameFileMirror()
+                pane.forgetFile(matches)
+                inPane.remove(pane.pane)
+                needsReopen = true
+            }
+        }
+        if (needsReopen && !resting) {
+            settle()
         }
     }
 

@@ -4,10 +4,12 @@ import com.xnotes.core.geometry.Rect
 import com.xnotes.core.history.Command
 import com.xnotes.core.history.CompositeCommand
 import com.xnotes.core.history.RefillShapes
+import com.xnotes.core.history.ReplaceStickyStrokes
 import com.xnotes.core.model.CanvasItem
 import com.xnotes.core.model.ConnectorItem
 import com.xnotes.core.model.EraseRule
 import com.xnotes.core.model.ShapeItem
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import java.util.IdentityHashMap
 
@@ -42,8 +44,11 @@ class EraseSession(private val doc: InfiniteDocument) {
     /** Filled shapes whose fill alone this drag took, with the fill each had. */
     private val unfilled = ArrayList<RefillShapes.Entry>()
 
+    /** Expanded sticky notes whose attached handwriting strokes were modified during this drag. */
+    private val stickyBefore = IdentityHashMap<StickyNoteItem, List<Stroke>>()
+
     /** Whether the drag has taken anything at all. */
-    val isEmpty: Boolean get() = entries.isEmpty() && unfilled.isEmpty()
+    val isEmpty: Boolean get() = entries.isEmpty() && unfilled.isEmpty() && stickyBefore.isEmpty()
 
     /**
      * Pass the eraser over ([cx], [cy]) with [radius], in content space. Returns the region that
@@ -58,6 +63,13 @@ class EraseSession(private val doc: InfiniteDocument) {
         val box = Rect(cx - radius, cy - radius, radius * 2, radius * 2)
         var dirty: Rect? = null
         for (item in doc.itemsIn(box)) {
+            if (item is StickyNoteItem && !item.locked && !item.collapsed && item.strokes.isNotEmpty()) {
+                if (eraseStickyStrokes(item, cx, cy, radius, area)) {
+                    doc.itemsChanged(listOf(item))
+                    dirty = dirty?.union(item.paintBounds()) ?: item.paintBounds()
+                }
+                continue
+            }
             if (!EraseRule.erasable(item)) continue
             if (EraseRule.takesFill(item, cx, cy, radius)) {
                 val shape = item as ShapeItem
@@ -98,14 +110,43 @@ class EraseSession(private val doc: InfiniteDocument) {
      * before any cut, as it did in the drag, so undo puts it back on a shape that is on the canvas.
      */
     fun buildCommand(): Command? {
-        val parts = ArrayList<Command>(2)
+        val parts = ArrayList<Command>(3)
         if (unfilled.isNotEmpty()) parts += OnCanvas(doc, RefillShapes(unfilled.toList()), unfilled.map { it.shape })
         if (entries.isNotEmpty()) parts += SplitCanvasItems(doc, entries.map { SplitCanvasItems.Split(it.at, it.original, it.fragments.toList()) })
+        for ((sticky, before) in stickyBefore) {
+            val after = sticky.strokes.toList()
+            if (after != before) parts += OnCanvas(doc, ReplaceStickyStrokes(sticky, before, after), listOf(sticky))
+        }
         return when (parts.size) {
             0 -> null
             1 -> parts[0]
             else -> CompositeCommand(parts)
         }
+    }
+
+    private fun eraseStickyStrokes(sticky: StickyNoteItem, cx: Double, cy: Double, radius: Double, area: Boolean): Boolean {
+        val current = sticky.strokes
+        var changed = false
+        val next = ArrayList<Stroke>(current.size)
+        for (st in current) {
+            val frags: List<Stroke>? = if (area) {
+                st.erasedBy(cx, cy, radius)
+            } else {
+                if (st.intersectsCircle(cx, cy, radius)) emptyList() else null
+            }
+            if (frags == null) {
+                next.add(st)
+                continue
+            }
+            if (!stickyBefore.containsKey(sticky)) stickyBefore[sticky] = current
+            next.addAll(frags)
+            changed = true
+        }
+        if (changed) {
+            sticky.strokes = next
+            sticky.bumpRevision()
+        }
+        return changed
     }
 
     /** Fold this cut into the entry for whichever item it ultimately came from. */

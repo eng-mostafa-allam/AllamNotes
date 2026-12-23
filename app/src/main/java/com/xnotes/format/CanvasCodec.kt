@@ -8,6 +8,7 @@ import com.xnotes.core.infinite.InfiniteDocument
 import com.xnotes.core.infinite.Waypoint
 import com.xnotes.core.model.AudioData
 import com.xnotes.core.model.AudioItem
+import com.xnotes.core.model.BoxStyle
 import com.xnotes.core.model.CanvasItem
 import com.xnotes.core.model.ConnectorEnd
 import com.xnotes.core.model.ConnectorItem
@@ -22,6 +23,7 @@ import com.xnotes.core.model.Rgba
 import com.xnotes.core.model.Routing
 import com.xnotes.core.model.ShapeItem
 import com.xnotes.core.model.ShapeLabel
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.SyncMark
 import com.xnotes.core.model.TapeItem
@@ -40,6 +42,8 @@ import com.xnotes.core.shapes.Elbow
 import com.xnotes.core.shapes.FreePath
 import com.xnotes.core.shapes.Head
 import com.xnotes.core.shapes.ShapeKind
+import com.xnotes.core.text.CharStyle
+import com.xnotes.core.text.TextFlow
 import com.xnotes.core.tools.InkPalette
 import com.xnotes.core.tools.Tool
 import com.xnotes.core.tools.ToolConfig
@@ -176,10 +180,12 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
                 assets.getOrNull(nextAsset[0]++)?.let { writeImage(j, item, it.first, ids[item]) }
             }
             is AudioItem -> audio.getOrNull(nextAudio[0]++)?.let { writeAudio(j, item, it.first) }
+            is TextItem -> writeText(j, item, ids[item])
             is ShapeItem -> writeShape(j, item, ids[item])
             is ConnectorItem -> writeConnector(j, item, ids)
             is TapeItem -> writeTape(j, item)
-            else -> {} // text and any unrecognized kind: not written, the canvas has none
+            is StickyNoteItem -> writeSticky(j, item)
+            else -> {} // unrecognized kind: skipped
         }
     }
 
@@ -318,6 +324,46 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
         j.name("rec_ms").value(m.ms)
     }
 
+    /**
+     * Identical to [DocumentCodec.writeText]: plain text box fields first, followed by rich flow
+     * XML and box frame styling only when set, so `.xcanvas` and `.xnote` share exact parity.
+     */
+    private fun writeText(j: JsonWrite, t: TextItem, id: Int?) {
+        val c = t.content
+        val flow = c.frozen
+        val box = t.box
+        j.beginObject()
+        j.name("kind").value(TextItem.KIND)
+        id?.let { j.name("id").value(it) }
+        j.name("pos").beginArray().value(t.pos.x).value(t.pos.y).endArray()
+        j.name("width").value(if (t.autoWidth) c.w else t.width)
+        j.name("text").value(c.plain)
+        j.name("rgba")
+        writeRgba(j, c.frame.defaultColor)
+        j.name("point_size").value(flow.defaultSizePt)
+        if (flow.defaultFace != TextItem.DEFAULT_FACE) j.name("font_face").value(flow.defaultFace.id)
+        if (flow.defaultColor == null) j.name("auto_color").value(true)
+        if (t.autoWidth) j.name("auto_width").value(true)
+        if (isRich(flow)) j.name("flow").value(String(FlowXml.write(flow), Charsets.UTF_8))
+        box.fill?.let {
+            j.name("box_fill")
+            writeRgba(j, it)
+        }
+        box.border?.let {
+            j.name("box_border")
+            writeRgba(j, it)
+        }
+        if (box.borderWidth != 0.0) j.name("box_border_width").value(box.borderWidth)
+        if (box.corner != 0.0) j.name("box_corner").value(box.corner)
+        t.sync?.let { writeSync(j, it) }
+        if (t.locked) j.name("locked").value(true)
+        t.group?.let { j.name("group").value(it) }
+        j.endObject()
+    }
+
+    private fun isRich(flow: TextFlow): Boolean =
+        flow.paragraphs.any { p -> !p.isDefaultStyle() || p.runs.any { it.style != CharStyle.DEFAULT } }
+
     private fun writeShape(j: JsonWrite, s: ShapeItem, id: Int?) {
         // A shape older readers cannot draw goes down as the polygon they can, its real geometry after.
         val standIn = s.legacyOutline()
@@ -409,6 +455,29 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
         if (t.pattern != TapePattern.SOLID) j.name("pattern").value(t.pattern.id)
         if (t.locked) j.name("locked").value(true)
         t.group?.let { j.name("group").value(it) }
+        j.endObject()
+    }
+
+    /** A sticky note: its expanded rect, pastel colour, text, collapsed state, and attached ink strokes. */
+    private fun writeSticky(j: JsonWrite, s: StickyNoteItem) {
+        j.beginObject()
+        j.name("kind").value(StickyNoteItem.KIND)
+        val snap = s.renderSnapshot()
+        j.name("rect").beginArray().value(snap.rect.x).value(snap.rect.y).value(snap.rect.w).value(snap.rect.h).endArray()
+        j.name("rgba")
+        writeRgba(j, snap.color)
+        if (snap.text.isNotEmpty()) j.name("text").value(snap.text)
+        if (snap.stickyKind != com.xnotes.core.model.StickyKind.FOLDABLE) j.name("skind").value(snap.stickyKind.id)
+        if (snap.stickyStyle != com.xnotes.core.model.StickyStyle.CLASSIC) j.name("sstyle").value(snap.stickyStyle.id)
+        if (snap.effectiveCollapsed) j.name("collapsed").value(true)
+        if (snap.strokes.isNotEmpty()) {
+            j.name("strokes").beginArray()
+            for (st in snap.strokes) writeStroke(j, st)
+            j.endArray()
+        }
+        s.sync?.let { writeSync(j, it) }
+        if (s.locked) j.name("locked").value(true)
+        s.group?.let { j.name("group").value(it) }
         j.endObject()
     }
 
@@ -741,6 +810,10 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
     private class ItemScratch {
         var locked = false
         var group: Int? = null
+        var collapsed = false
+        var stickyKind: String? = null
+        var stickyStyle: String? = null
+        var stickyStrokes: List<Stroke>? = null
         var kind: String? = null
         var id: Int? = null
         var connector: ConnectorScratch? = null
@@ -756,6 +829,18 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
         var srcH = 0
         var orientation = 0
         var angle = 0.0
+        var pos: Pt? = null
+        var width = TextItem.DEFAULT_WIDTH
+        var text = ""
+        var pointSize = TextItem.DEFAULT_POINT_SIZE
+        var fontFace = ""
+        var autoColor = false
+        var autoWidth = false
+        var flowXml: String? = null
+        var boxFill: Rgba? = null
+        var boxBorder: Rgba? = null
+        var boxBorderWidth = 0.0
+        var boxCorner = 0.0
         var shape: String? = null
         var geom: String? = null
         var flipGeom: String? = null
@@ -833,6 +918,17 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
                 "src_h" -> s.srcH = intOr(p, 0)
                 "orientation" -> s.orientation = intOr(p, 0)
                 "angle" -> s.angle = doubleOr(p, 0.0)
+                "pos" -> s.pos = ptOrNull(p)
+                "text" -> s.text = stringOr(p, "")
+                "point_size" -> s.pointSize = doubleOr(p, TextItem.DEFAULT_POINT_SIZE)
+                "font_face" -> s.fontFace = stringOr(p, "")
+                "auto_color" -> s.autoColor = boolOr(p, false)
+                "auto_width" -> s.autoWidth = boolOr(p, false)
+                "flow" -> s.flowXml = stringOrNull(p)
+                "box_fill" -> s.boxFill = rgbaOrNull(p)
+                "box_border" -> s.boxBorder = rgbaOrNull(p)
+                "box_border_width" -> s.boxBorderWidth = doubleOr(p, 0.0)
+                "box_corner" -> s.boxCorner = doubleOr(p, 0.0)
                 "shape" -> s.shape = stringOr(p, "")
                 "geom" -> s.geom = stringOrNull(p)
                 "flip_geom" -> s.flipGeom = stringOrNull(p)
@@ -864,10 +960,18 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
                 "rec_ms" -> s.recMs = intOr(p, 0)
                 "mode" -> s.mode = stringOrNull(p)
                 "pattern" -> s.pattern = stringOrNull(p)
-                "width" -> s.tapeWidth = doubleOrNull(p)
+                "width" -> {
+                    val w = doubleOrNull(p)
+                    if (w != null) s.width = w
+                    s.tapeWidth = w
+                }
                 "rgba" -> s.rgba = rgbaOrNull(p)
                 "cuts" -> s.cuts = parseCuts(p)
                 "part" -> s.part = rectOrNull(p)?.let { partWithin(it) }
+                "collapsed" -> s.collapsed = boolOr(p, false)
+                "skind" -> s.stickyKind = stringOrNull(p)
+                "sstyle" -> s.stickyStyle = stringOrNull(p)
+                "strokes" -> s.stickyStrokes = parseStickyStrokes(p)
                 else -> p.skipValue()
             }
         }
@@ -893,18 +997,49 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
                     pending.add(PendingAudio(items.size + pending.size, asset, s.rect, s.rid, s.name, s.durationMs, s.peaks ?: ByteArray(0), s.locked, s.group))
                 }
             }
+            TextItem.KIND -> buildText(s).takeIf { it.text.isNotBlank() }?.let { items.add(it) }
             ShapeItem.KIND, ShapeItem.GLYPHS_KIND, ShapeItem.FILL_KIND -> {
                 val c = s.connector
                 items.add(if (c != null && s.kind == ShapeItem.KIND) buildConnector(s, c, glue) else buildShape(s))
             }
             TapeItem.KIND -> buildTape(s)?.let { items.add(it) }
-            else -> {} // text and any unrecognized kind: skipped (forgiving)
+            StickyNoteItem.KIND -> buildSticky(s)?.let { items.add(it) }
+            else -> {} // unrecognized kind: skipped (forgiving)
         }
         if (items.size > before) glue.named(items[before], s.id)
         // Absent on every canvas written before locking existed, which reads back as unlocked.
         if (s.locked && items.size > before) items[before].locked = true
         if (s.group != null && items.size > before) items[before].group = s.group
         if (sync != null && items.size > before) items[before].sync = sync
+    }
+
+    /** Builds a [TextItem] matching [DocumentCodec.buildText] verbatim (Items 1 & 24 Phase 2). */
+    private fun buildText(s: ItemScratch): TextItem {
+        val color = if (s.autoColor) null else s.rgba ?: TextItem.DEFAULT_COLOR
+        val face = FontFace.fromId(s.fontFace)
+        val rich = s.flowXml?.let { xml ->
+            TextItem.boxFlow(color, s.pointSize, face).also { flow ->
+                FlowXml.readInto(flow, xml.toByteArray(Charsets.UTF_8))
+                TextItem.boxFlow(color, s.pointSize, face).let {
+                    flow.margins = it.margins
+                    flow.defaultColor = it.defaultColor
+                    flow.defaultSizePt = it.defaultSizePt
+                    flow.defaultFace = it.defaultFace
+                }
+            }.takeIf { it.paragraphs.isNotEmpty() }
+        }
+        val item = if (rich != null) {
+            TextItem(s.pos ?: Pt.ZERO, s.width, s.autoWidth, rich, textMeasurer)
+        } else {
+            TextItem(s.pos ?: Pt.ZERO, s.width, s.text, color, s.pointSize, face, textMeasurer, s.autoWidth)
+        }
+        if (s.boxFill != null || s.boxBorder != null || s.boxBorderWidth != 0.0 || s.boxCorner != 0.0) {
+            item.box = BoxStyle(
+                s.boxFill, s.boxBorder,
+                s.boxBorderWidth.coerceIn(0.0, BoxStyle.MAX_BORDER), s.boxCorner.coerceIn(0.0, BoxStyle.MAX_CORNER),
+            )
+        }
+        return item
     }
 
     /** A tape, or null without the points it runs along. A strip or a rectangle keeps its axis's two ends. */
@@ -916,6 +1051,36 @@ class CanvasCodec(private val imageCodec: ImageCodec, private val textMeasurer: 
             TapeShape(mode, if (mode == TapeMode.FREEHAND) points else points.take(2), width),
             s.rgba ?: InkPalette.LEGACY,
             TapePattern.fromId(s.pattern),
+        )
+    }
+
+    private fun parseStickyStrokes(p: JsonPull): List<Stroke> {
+        if (p.peek() != JsonPull.Token.BEGIN_ARRAY) {
+            p.skipValue()
+            return emptyList()
+        }
+        val subItems = ArrayList<CanvasItem>()
+        val subPending = ArrayList<Pending>()
+        val subGlue = GlueRead()
+        p.beginArray()
+        while (p.hasNext()) parseItem(p, subItems, subPending, subGlue)
+        p.endArray()
+        return subItems.filterIsInstance<Stroke>()
+    }
+
+    private fun buildSticky(s: ItemScratch): StickyNoteItem? {
+        val r = s.rect ?: return null
+        val kind = com.xnotes.core.model.StickyKind.fromId(s.stickyKind)
+        val style = com.xnotes.core.model.StickyStyle.fromId(s.stickyStyle)
+        return StickyNoteItem(
+            rect = r,
+            color = s.rgba ?: StickyNoteItem.DEFAULT_COLOR,
+            text = s.text,
+            collapsed = if (kind == com.xnotes.core.model.StickyKind.FIXED) false else s.collapsed,
+            strokes = s.stickyStrokes.orEmpty(),
+            stickyKind = kind,
+            stickyStyle = style,
+            measurer = textMeasurer,
         )
     }
 

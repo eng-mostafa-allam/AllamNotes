@@ -20,6 +20,9 @@ enum class DocumentKind(val extension: String) {
 
     /** A Word document: shown alongside PDFs in the explorer; opening it creates a real PDF copy to annotate. */
     DOCX("docx"),
+
+    /** A Markdown document: local-only (Gate 0); opens directly in the formatted Markdown + LaTeX reader. */
+    MARKDOWN("md"),
     ;
 
     /** The extension with its dot, as it appears at the end of a file name. */
@@ -29,11 +32,13 @@ enum class DocumentKind(val extension: String) {
         /** The kind [name] denotes, or null when it is not a document at all. */
         fun ofName(name: String): DocumentKind? =
             entries.firstOrNull { name.endsWith(it.suffix, ignoreCase = true) }
+                ?: if (name.endsWith(".markdown", ignoreCase = true)) MARKDOWN else null
 
         fun isDocument(name: String): Boolean = ofName(name) != null
 
         /** [name] without its document extension, or unchanged when it has none. */
         fun stripSuffix(name: String): String {
+            if (name.endsWith(".markdown", ignoreCase = true)) return name.dropLast(".markdown".length)
             val kind = ofName(name) ?: return name
             return name.dropLast(kind.suffix.length)
         }

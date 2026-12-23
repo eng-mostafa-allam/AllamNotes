@@ -103,13 +103,30 @@ class AddItems(private val page: Page, private val items: List<CanvasItem>) : Co
 }
 
 /** Remove a set of (page, item) pairs (object erase, or delete selection). */
-class EraseItems(private val removals: List<Pair<Page, CanvasItem>>) : Command {
+class EraseItems(
+    private val removals: List<Pair<Page, CanvasItem>>,
+    private val originalIndices: List<Int>? = null,
+) : Command {
     override fun redo() {
         for ((page, item) in removals) page.items.removeRef(item)
     }
 
     override fun undo() {
-        for ((page, item) in removals) if (!page.items.containsRef(item)) page.items.add(item)
+        val idxs = originalIndices
+        if (idxs != null && idxs.size == removals.size) {
+            // Re-insert in ascending original index order so every item (e.g. glued Mind Map connectors
+            // behind cards) lands back in its exact original Z-order slot!
+            val ordered = removals.indices.sortedBy { idxs[it] }
+            for (k in ordered) {
+                val (page, item) = removals[k]
+                if (!page.items.containsRef(item)) {
+                    val slot = idxs[k].coerceIn(0, page.items.size)
+                    page.items.add(slot, item)
+                }
+            }
+        } else {
+            for ((page, item) in removals) if (!page.items.containsRef(item)) page.items.add(item)
+        }
     }
 
     override fun touched(locate: (CanvasItem) -> Page?) = removals
@@ -263,6 +280,28 @@ class RestyleBox(private val item: TextItem, private val old: BoxStyle, private 
     override fun undo() {
         item.box = old
     }
+
+    override fun touched(locate: (CanvasItem) -> Page?) = pagedItems(listOf(item), locate)
+}
+
+/** Replace a text box's whole rich [TextFlow] (used by Markdown/LaTeX-preserving canvas text editing). */
+class ReplaceTextFlow(
+    private val item: TextItem,
+    private val before: com.xnotes.core.text.TextFlow,
+    private val after: com.xnotes.core.text.TextFlow,
+) : Command {
+    private fun apply(src: com.xnotes.core.text.TextFlow) {
+        val copy = src.deepCopy()
+        item.flow.defaultColor = copy.defaultColor
+        item.flow.defaultSizePt = copy.defaultSizePt
+        item.flow.defaultFace = copy.defaultFace
+        item.flow.paragraphs.clear()
+        item.flow.paragraphs.addAll(copy.paragraphs)
+        item.reflow()
+    }
+
+    override fun redo() = apply(after)
+    override fun undo() = apply(before)
 
     override fun touched(locate: (CanvasItem) -> Page?) = pagedItems(listOf(item), locate)
 }

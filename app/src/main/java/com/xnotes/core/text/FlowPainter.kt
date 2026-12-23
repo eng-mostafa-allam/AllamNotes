@@ -349,7 +349,11 @@ object FlowPainter {
         when (m.kind) {
             ListKind.BULLET -> {
                 val radius = (ascent * 0.16).coerceIn(2.0, 6.0)
-                val cx = m.rect.right - FlowLayout.MARKER_GAP - radius
+                val cx = if (m.rtl) {
+                    m.rect.left + FlowLayout.MARKER_GAP + radius
+                } else {
+                    m.rect.right - FlowLayout.MARKER_GAP - radius
+                }
                 val cy = line.baseline - ascent * 0.32
                 r.drawBullet(Pt(cx, cy), radius, line.baseline, m.font, color)
             }
@@ -358,13 +362,21 @@ object FlowPainter {
             }
             ListKind.CHECK -> {
                 val side = (ascent * 0.85).coerceIn(8.0, 26.0)
-                val box = Rect(m.rect.right - FlowLayout.MARKER_GAP - side, line.baseline - side, side, side)
+                val boxX = if (m.rtl) {
+                    m.rect.left + FlowLayout.MARKER_GAP
+                } else {
+                    m.rect.right - FlowLayout.MARKER_GAP - side
+                }
+                val box = Rect(boxX, line.baseline - side, side, side)
                 r.drawCheckbox(box, (side / 9.0).coerceAtLeast(1.2), m.checked, line.baseline, m.font, color)
             }
             ListKind.NONE -> return
         }
         // Copied, a marker is followed by a real space, so "• item" does not read "•item".
-        if (r.writesText) r.drawTextRun(" ", m.rect.right - FlowLayout.MARKER_GAP, line.baseline, m.font, color)
+        if (r.writesText) {
+            val spaceX = if (m.rtl) m.rect.left + FlowLayout.MARKER_GAP else m.rect.right - FlowLayout.MARKER_GAP
+            r.drawTextRun(" ", spaceX, line.baseline, m.font, color)
+        }
     }
 
     /** What [style]'s text draws in: its own colour, else a link's, else the flow's; faded on a ticked to-do. */

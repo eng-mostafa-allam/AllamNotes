@@ -33,6 +33,7 @@ internal object EnglishWords : ExplorerWords {
         EntryKind.NOTE -> "Notes"
         EntryKind.PDF -> "PDFs"
         EntryKind.DOCX -> "Word docs"
+        EntryKind.MARKDOWN -> "Markdown files"
         EntryKind.CANVAS -> "Canvases"
     }
     override fun hue(h: Hue) = h.name.lowercase().replaceFirstChar { it.uppercase() }

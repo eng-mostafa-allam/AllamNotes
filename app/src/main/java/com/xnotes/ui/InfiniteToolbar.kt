@@ -1,48 +1,33 @@
 package com.xnotes.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.res.vectorResource
-import androidx.compose.ui.unit.dp
 import com.xnotes.R
 import com.xnotes.core.tools.Tool
-import com.xnotes.core.tools.ToolbarItem
+import com.xnotes.settings.ToolbarPosition
 import com.xnotes.ui.icons.XnotesIcons
-import com.xnotes.ui.theme.toComposeColor
-
-/** Which tool a toolbar item arms, for the items that are simply a tool button. */
-private val CANVAS_TOOL_OF: Map<ToolbarItem, Tool> = mapOf(
-    ToolbarItem.PEN to Tool.PEN,
-    ToolbarItem.DASHED to Tool.DASHED,
-    ToolbarItem.CALLIGRAPHY to Tool.CALLIGRAPHY,
-    ToolbarItem.SPEED to Tool.SPEED,
-    ToolbarItem.TAPER to Tool.TAPER,
-    ToolbarItem.HIGHLIGHTER to Tool.HIGHLIGHTER,
-    ToolbarItem.ERASER to Tool.ERASER,
-    ToolbarItem.PAN to Tool.PAN,
-    ToolbarItem.SELECT to Tool.SELECT,
-    ToolbarItem.LASSO to Tool.LASSO,
-    ToolbarItem.SHAPE to Tool.SHAPE,
-    ToolbarItem.TAPE to Tool.TAPE,
-)
+import com.xnotes.ui.theme.LocalPalette
 
 /**
- * The infinite canvas's chrome. A separate bar from the paged [Toolbar] because most of that one
- * addresses pages, viewing modes, pagination and text, none of which exist here; but it is built
- * from the same pieces, so the two look like one app rather than two.
- *
- * It draws from its own [com.xnotes.core.tools.ToolbarLayout], arranged in Preferences exactly as
- * the paged bar is. Its own, not the paged one: page navigation means nothing here and a waypoint
- * means nothing there, so the two layouts hold different items and are stored apart.
+ * The infinite canvas's chrome, unified with the paged [Toolbar]'s 2-row NoteWise-style design:
+ * a calm main bar (Home, Quick File Switcher, Pen, Highlighter, Eraser, Undo/Redo, Write Lock,
+ * Theme, Expand) plus an expandable [ToolbarSubRow] pill for Pen/Highlighter styles, widths,
+ * swatches, and More Tools (canvas tools, Insert, Waypoints, AI Study, Export MD, Canvas Settings).
  */
 @Composable
 fun InfiniteToolbar(
@@ -51,136 +36,324 @@ fun InfiniteToolbar(
     onToggleFullscreen: () -> Unit,
     onOpenBackstage: () -> Unit,
     onInsertImage: () -> Unit = {},
+    onAddStickers: (() -> Unit)? = null,
     onClosePane: (() -> Unit)? = null,
     onInsertAudio: () -> Unit = {},
     onRecordAudio: () -> Unit = {},
     onTakePhoto: () -> Unit = {},
     tabs: OpenTabs? = null,
     onToggleTheme: (() -> Unit)? = null,
+    onExportMarkdown: (() -> Unit)? = null,
+    onExportPdf: (() -> Unit)? = null,
+    onAiStudy: (() -> Unit)? = null,
+    onMcqExam: (() -> Unit)? = null,
+    parentEditor: Editor? = null,
+    onOpenFile: (String) -> Unit = {},
+    inSplit: Boolean = false,
+    isSameFileSplit: Boolean = false,
+    onOpenSameFileSplit: () -> Unit = {},
+    onOpenSecondFile: (String) -> Unit = {},
+    onSwapSplitPanes: () -> Unit = {},
+    onCloseSecondPane: () -> Unit = {},
 ) {
-    // The stroke tools use the same designed drawables the paged toolbar does, so a pen looks like
-    // a pen on either canvas rather than like a generic glyph.
-    val toolIcons: Map<Tool, ImageVector> = mapOf(
-        Tool.PEN to ImageVector.vectorResource(R.drawable.ic_stroke_regular),
-        Tool.DASHED to ImageVector.vectorResource(R.drawable.ic_stroke_dashed),
-        Tool.CALLIGRAPHY to ImageVector.vectorResource(R.drawable.ic_stroke_calligraphy),
-        Tool.SPEED to ImageVector.vectorResource(R.drawable.ic_stroke_speed),
-        Tool.TAPER to ImageVector.vectorResource(R.drawable.ic_stroke_taper),
-        Tool.HIGHLIGHTER to ImageVector.vectorResource(R.drawable.ic_stroke_highlighter),
+    val toolIcons: Map<Tool, ImageVector> = strokeToolIcons() + mapOf(
         Tool.PAN to XnotesIcons.pan,
         Tool.ERASER to XnotesIcons.eraser,
         Tool.SHAPE to XnotesIcons.shape,
         Tool.SELECT to XnotesIcons.select,
         Tool.LASSO to XnotesIcons.lasso,
         Tool.TAPE to XnotesIcons.tape,
+        Tool.SCREENSHOT to XnotesIcons.scissors,
     )
-    var eraserOpen by remember { mutableStateOf(false) }
-    var shapeOpen by remember { mutableStateOf(false) }
-    var penOpen by remember { mutableStateOf<Tool?>(null) }
-    var selectOpen by remember { mutableStateOf(false) }
-    var tapeOpen by remember { mutableStateOf(false) }
-    // Which swatch has the colour picker open, as on the paged bar: tapping the armed swatch again
-    // opens it, so the five colours are both the ink and the way to change it.
+    var configForTool by remember { mutableStateOf<Tool?>(null) }
     var switcherIndex by remember { mutableStateOf<Int?>(null) }
+    var subRow by remember { mutableStateOf(ToolbarSubRow.NONE) }
+    var lastWriteTool by remember { mutableStateOf(Tool.PEN) }
+    var lastPenTool by remember { mutableStateOf(Tool.PEN) }
+    val activePenTool = if (editor.tool in PEN_TOOLS) editor.tool else lastPenTool
+    val writeLocked = editor.tool == Tool.PAN
 
-    // Pinned outside the scrolling strip, so closing a split pane is always one tap away.
-    ToolbarFrame(
-        trailing = {
-            onClosePane?.let {
-                ClosePaneButton(it)
-                BarEndGap()
+    LaunchedEffect(editor.tool) {
+        if (editor.tool != Tool.PAN) lastWriteTool = editor.tool
+        if (editor.tool in PEN_TOOLS) lastPenTool = editor.tool
+    }
+
+    // Auto-hide Pen / Highlighter sub-row once the user starts writing on the infinite canvas.
+    var lastPressSeq by remember { mutableStateOf(editor.canvasPressSeq) }
+    LaunchedEffect(editor.canvasPressSeq) {
+        if (editor.canvasPressSeq != lastPressSeq) {
+            lastPressSeq = editor.canvasPressSeq
+            if (subRow == ToolbarSubRow.PEN || subRow == ToolbarSubRow.HIGHLIGHTER) {
+                subRow = ToolbarSubRow.NONE
+                switcherIndex = null
+                configForTool = null
             }
-        },
-    ) {
-        val sections = editor.toolbarLayout.visibleSections
-        sections.forEachIndexed { index, section ->
-            if (index > 0) Separator()
-            for (entry in section.visibleEntries) {
-                when (val item = entry.item) {
-                    ToolbarItem.HOME -> ToolbarIcon(XnotesIcons.prev, stringResource(R.string.toolbar_home)) { onOpenBackstage() }
+        }
+    }
 
-                    in CANVAS_TOOL_OF -> {
-                        val tool = CANVAS_TOOL_OF.getValue(item)
-                        val icon = toolIcons[tool]
-                        if (icon != null) {
-                            Box {
-                                // Tapping the armed tool again opens its settings, as the paged bar does.
-                                val armed = editor.tool == tool
-                                val configurable = tool.isStroke || tool == Tool.ERASER || tool == Tool.SHAPE || tool == Tool.SELECT || tool == Tool.TAPE
-                                ToolbarIcon(
-                                    icon,
-                                    stringResource(tool.labelRes),
-                                    active = armed,
-                                    hint = if (armed && configurable) stringResource(R.string.tip_tap_for_settings) else null,
-                                ) {
-                                    when {
-                                        tool == Tool.ERASER && editor.tool == tool -> eraserOpen = true
-                                        tool == Tool.SHAPE && editor.tool == tool -> shapeOpen = true
-                                        tool == Tool.SELECT && editor.tool == tool -> selectOpen = true
-                                        tool == Tool.TAPE && editor.tool == tool -> tapeOpen = true
-                                        tool.isStroke && editor.tool == tool -> penOpen = tool
-                                        else -> editor.armTool(tool)
-                                    }
-                                }
-                                // The very popups the paged toolbar opens, not lookalikes: same
-                                // controls, same wording, same ranges, and they cannot drift apart.
-                                if (tool == Tool.ERASER && eraserOpen) EraserConfigPopup(editor) { eraserOpen = false }
-                                if (tool == Tool.SHAPE && shapeOpen) ShapeConfigPopup(editor) { shapeOpen = false }
-                                if (tool == Tool.SELECT && selectOpen) SelectConfigPopup(editor) { selectOpen = false }
-                                if (tool == Tool.TAPE && tapeOpen) TapeConfigPopup(editor) { tapeOpen = false }
-                                if (penOpen == tool) ToolConfigPopup(editor, tool) { penOpen = null }
-                            }
-                        }
+    val look = LocalToolbarLook.current
+    val mainBar: @Composable () -> Unit = {
+        ToolbarFrame(
+            leading = {
+                if (parentEditor != null) {
+                    BarEndGap()
+                    SplitViewToolbarButton(
+                        editor = parentEditor,
+                        inSplit = inSplit,
+                        isSameFileSplit = isSameFileSplit,
+                        onOpenSameFile = onOpenSameFileSplit,
+                        onOpenSecondFile = onOpenSecondFile,
+                        onSwapPanes = onSwapSplitPanes,
+                        onCloseSecondPane = onCloseSecondPane,
+                        onOpenMenu = {
+                            configForTool = null
+                            switcherIndex = null
+                        },
+                    )
+                    Rule()
+                }
+            },
+            trailing = {
+                onClosePane?.let {
+                    ClosePaneButton(it)
+                    BarEndGap()
+                }
+            },
+        ) {
+            ToolbarIcon(XnotesIcons.prev, stringResource(R.string.toolbar_home)) { onOpenBackstage() }
+            if (parentEditor != null) {
+                QuickFileSwitcherButton(parentEditor, onOpenFile)
+            }
+            Separator()
+            ToolbarIcon(
+                icon = toolIcons[activePenTool] ?: XnotesIcons.edit,
+                contentDescription = stringResource(activePenTool.labelRes),
+                active = editor.tool in PEN_TOOLS,
+            ) {
+                configForTool = null
+                switcherIndex = null
+                if (editor.tool in PEN_TOOLS) {
+                    subRow = if (subRow == ToolbarSubRow.PEN) ToolbarSubRow.NONE else ToolbarSubRow.PEN
+                } else {
+                    editor.armTool(activePenTool)
+                    subRow = ToolbarSubRow.PEN
+                }
+            }
+            ToolbarIcon(
+                icon = toolIcons[Tool.HIGHLIGHTER] ?: XnotesIcons.highlight,
+                contentDescription = stringResource(Tool.HIGHLIGHTER.labelRes),
+                active = editor.tool == Tool.HIGHLIGHTER,
+            ) {
+                configForTool = null
+                switcherIndex = null
+                if (editor.tool == Tool.HIGHLIGHTER) {
+                    subRow = if (subRow == ToolbarSubRow.HIGHLIGHTER) ToolbarSubRow.NONE else ToolbarSubRow.HIGHLIGHTER
+                } else {
+                    editor.armTool(Tool.HIGHLIGHTER)
+                    subRow = ToolbarSubRow.HIGHLIGHTER
+                }
+            }
+            Box {
+                ToolbarIcon(
+                    icon = toolIcons[Tool.ERASER] ?: XnotesIcons.eraser,
+                    contentDescription = stringResource(Tool.ERASER.labelRes),
+                    active = editor.tool == Tool.ERASER,
+                    hint = if (editor.tool == Tool.ERASER) stringResource(R.string.tip_tap_for_settings) else null,
+                ) {
+                    subRow = ToolbarSubRow.NONE
+                    switcherIndex = null
+                    if (editor.tool == Tool.ERASER) {
+                        configForTool = if (configForTool == Tool.ERASER) null else Tool.ERASER
+                    } else {
+                        editor.armTool(Tool.ERASER)
+                        configForTool = null
                     }
+                }
+                if (configForTool == Tool.ERASER) {
+                    EraserConfigPopup(editor) { configForTool = null }
+                }
+            }
+            Separator()
+            ToolbarIcon(XnotesIcons.undo, stringResource(R.string.undo), enabled = editor.canUndo, shortcut = Keys.UNDO) { editor.undo() }
+            ToolbarIcon(XnotesIcons.redo, stringResource(R.string.redo), enabled = editor.canRedo, shortcut = Keys.REDO) { editor.redo() }
+            Separator()
+            ToolbarIcon(
+                icon = if (writeLocked) XnotesIcons.lock else XnotesIcons.unlock,
+                contentDescription = stringResource(if (writeLocked) R.string.write_lock_on else R.string.write_lock_off),
+                active = writeLocked,
+            ) {
+                configForTool = null
+                switcherIndex = null
+                subRow = ToolbarSubRow.NONE
+                if (writeLocked) {
+                    editor.armTool(lastWriteTool)
+                } else {
+                    editor.armTool(Tool.PAN)
+                }
+            }
+            onToggleTheme?.let {
+                ThemeToggleToolbarIcon(isDark = LocalPalette.current.isDark, onToggle = it)
+            }
+            ToolbarIcon(
+                icon = if (subRow == ToolbarSubRow.MORE_TOOLS) XnotesIcons.chevronUp else XnotesIcons.chevronDown,
+                contentDescription = stringResource(if (subRow == ToolbarSubRow.MORE_TOOLS) R.string.collapse_toolbar else R.string.expand_toolbar),
+                active = subRow == ToolbarSubRow.MORE_TOOLS,
+            ) {
+                configForTool = null
+                switcherIndex = null
+                subRow = if (subRow == ToolbarSubRow.MORE_TOOLS) ToolbarSubRow.NONE else ToolbarSubRow.MORE_TOOLS
+            }
+            if (!LocalBar.current.vertical) editor.renderFailure?.let {
+                Separator()
+                Label(stringResource(R.string.gl_unavailable))
+            }
+            if (!LocalBar.current.vertical && editor.outOfMemory) {
+                Separator()
+                Label(stringResource(R.string.canvas_out_of_memory))
+            }
+        }
+    }
 
-                    ToolbarItem.WAND -> ToolbarIcon(
-                        XnotesIcons.magicWand,
-                        stringResource(R.string.tool_wand),
-                        active = editor.wandEnabled,
-                    ) { editor.toggleWand() }
-
-                    ToolbarItem.IMAGE -> InsertButton(
-                        owner = editor,
-                        imageRows = listOf(
-                            InsertRow(XnotesIcons.image, stringResource(R.string.insert_image_ellipsis)) { onInsertImage() },
-                            InsertRow(XnotesIcons.camera, stringResource(R.string.take_photo)) { onTakePhoto() },
-                        ),
-                        onAudioFromFile = onInsertAudio,
-                        onRecord = onRecordAudio,
+    val isVerticalSubBar = look.position == ToolbarPosition.LEFT || look.position == ToolbarPosition.RIGHT
+    val subBar: @Composable () -> Unit = {
+        AnimatedVisibility(
+            visible = subRow != ToolbarSubRow.NONE,
+            enter = (if (isVerticalSubBar) expandHorizontally(tween(170)) else expandVertically(tween(170))) + fadeIn(tween(150)),
+            exit = (if (isVerticalSubBar) shrinkHorizontally(tween(150)) else shrinkVertically(tween(150))) + fadeOut(tween(120)),
+        ) {
+            ToolbarSubRowPill(position = look.position) {
+                when (subRow) {
+                    ToolbarSubRow.PEN -> PenSubRowContent(
+                        host = editor,
+                        drag = editor,
+                        activeTool = editor.tool,
+                        activePenTool = activePenTool,
+                        toolIcons = toolIcons,
+                        toolbarColors = editor.toolbarColors,
+                        toolbarColorCount = editor.toolbarColorCount,
+                        activeColorIndex = editor.activeColorIndex,
+                        onSelectTool = { editor.armTool(it) },
+                        onPickColor = { editor.pickColor(it) },
+                        switcherIndex = switcherIndex,
+                        setSwitcherIndex = { switcherIndex = it },
+                        configForTool = configForTool,
+                        setConfigForTool = { configForTool = it },
                     )
 
-                    ToolbarItem.COLORS ->
-                        editor.toolbarColors.take(editor.toolbarColorCount).forEachIndexed { i, color ->
-                            Box {
-                                Swatch(color.toComposeColor(), active = editor.activeColorIndex == i, drag = editor, ink = color) {
-                                    if (editor.activeColorIndex == i) switcherIndex = i else editor.pickColor(i)
-                                }
-                                if (switcherIndex == i) ColorSwitcherPopup(editor, i) { switcherIndex = null }
+                    ToolbarSubRow.HIGHLIGHTER -> HighlighterSubRowContent(
+                        host = editor,
+                        drag = editor,
+                        toolbarColors = editor.toolbarColors,
+                        toolbarColorCount = editor.toolbarColorCount,
+                        activeColorIndex = editor.activeColorIndex,
+                        onSelectTool = { editor.armTool(it) },
+                        onPickColor = { editor.pickColor(it) },
+                        switcherIndex = switcherIndex,
+                        setSwitcherIndex = { switcherIndex = it },
+                        configForTool = configForTool,
+                        setConfigForTool = { configForTool = it },
+                    )
+
+                    ToolbarSubRow.MORE_TOOLS -> {
+                        val extraTools = listOf(Tool.SELECT, Tool.LASSO, Tool.SHAPE, Tool.TAPE, Tool.SCREENSHOT)
+                        extraTools.forEach { t ->
+                            CanvasToolButton(editor, t, toolIcons[t], configForTool) { configForTool = it }
+                        }
+                        Separator()
+                        ToolbarIcon(
+                            XnotesIcons.magicWand,
+                            stringResource(R.string.tool_wand),
+                            active = editor.wandEnabled,
+                        ) { editor.toggleWand() }
+                        var stickersOpen by remember { mutableStateOf(false) }
+                        var stickyColorOpen by remember { mutableStateOf(false) }
+                        InsertButton(
+                            owner = editor,
+                            imageRows = listOf(
+                                InsertRow(XnotesIcons.image, stringResource(R.string.insert_image_ellipsis)) { onInsertImage() },
+                                InsertRow(XnotesIcons.camera, stringResource(R.string.take_photo)) { onTakePhoto() },
+                                InsertRow(XnotesIcons.paste, stringResource(R.string.paste_image)) { editor.pasteImage() },
+                                InsertRow(XnotesIcons.sticker, stringResource(R.string.stickers), more = true) { stickersOpen = true },
+                                InsertRow(XnotesIcons.note, stringResource(R.string.insert_sticky_note), more = true) { stickyColorOpen = true },
+                            ),
+                            onAudioFromFile = onInsertAudio,
+                            onRecord = onRecordAudio,
+                        ) {
+                            if (stickersOpen) {
+                                StickersMenu(
+                                    userStickers = parentEditor?.stickers.orEmpty(),
+                                    onInsertBuiltIn = { editor.insertBuiltInSticker(it) },
+                                    onInsertUserSticker = { editor.insertStickerFile(it) },
+                                    onRemoveUserSticker = parentEditor?.let { pe -> { f -> pe.removeSticker(f) } },
+                                    onAddStickers = onAddStickers,
+                                    onDismiss = { stickersOpen = false },
+                                )
+                            }
+                            if (stickyColorOpen) {
+                                val prefs = parentEditor?.let { pe -> remember(pe.prefsVersion) { pe.preferences } }
+                                StickyNotePicker(
+                                    initialKind = com.xnotes.core.model.StickyKind.fromId(prefs?.lastStickyKind),
+                                    initialStyle = com.xnotes.core.model.StickyStyle.fromId(prefs?.lastStickyStyle),
+                                    initialColor = prefs?.lastStickyColor ?: com.xnotes.core.model.StickyNoteItem.DEFAULT_COLOR,
+                                    onPick = { kind, style, color ->
+                                        parentEditor?.rememberStickyDefaults(kind, style, color)
+                                        editor.insertStickyNote(color = color, kind = kind, style = style)
+                                    },
+                                    onDismiss = { stickyColorOpen = false },
+                                )
                             }
                         }
+                        Separator()
+                        WaypointsToolbarButton(editor)
+                        onAiStudy?.let { ToolbarIcon(XnotesIcons.sparkles, stringResource(R.string.study_action)) { it() } }
+                        onMcqExam?.let { ToolbarIcon(XnotesIcons.mcqExam, stringResource(R.string.mcq_exam_action)) { it() } }
+                        onExportMarkdown?.let { ToolbarIcon(XnotesIcons.exportDoc, stringResource(R.string.md_export_action)) { it() } }
+                        CanvasSettingsButton(editor, fullscreen, onToggleFullscreen, tabs, onExportPdf = onExportPdf)
+                    }
 
-                    ToolbarItem.UNDO ->
-                        ToolbarIcon(XnotesIcons.undo, stringResource(R.string.undo), enabled = editor.canUndo, shortcut = Keys.UNDO) { editor.undo() }
-                    ToolbarItem.REDO ->
-                        ToolbarIcon(XnotesIcons.redo, stringResource(R.string.redo), enabled = editor.canRedo, shortcut = Keys.REDO) { editor.redo() }
-
-                    // Everything else belongs to the paged bar; a canvas layout never holds one.
-                    else -> Unit
+                    ToolbarSubRow.NONE -> Unit
                 }
             }
         }
-        if (sections.isNotEmpty()) Separator()
-        onToggleTheme?.let { ThemeToggleToolbarIcon(isDark = com.xnotes.ui.theme.LocalPalette.current.isDark, onToggle = it) }
-        CanvasSettingsButton(editor, fullscreen, onToggleFullscreen, tabs)
+    }
 
-        if (!LocalBar.current.vertical) editor.renderFailure?.let {
-            Separator()
-            Label(stringResource(R.string.gl_unavailable))
+    ToolbarWithSubRowLayout(position = look.position, mainBar = mainBar, subBar = subBar)
+}
+
+/** A canvas tool button inside [InfiniteToolbar]'s More Tools sub-row, opening its config popup on re-tap. */
+@Composable
+private fun CanvasToolButton(
+    editor: InfiniteEditor,
+    tool: Tool,
+    icon: ImageVector?,
+    configForTool: Tool?,
+    setConfigForTool: (Tool?) -> Unit,
+) {
+    if (icon == null) return
+    val armed = editor.tool == tool
+    val configurable = tool == Tool.SHAPE || tool == Tool.SELECT || tool == Tool.TAPE || tool == Tool.ERASER || tool.isStroke
+    Box {
+        ToolbarIcon(
+            icon = icon,
+            contentDescription = stringResource(tool.labelRes),
+            active = armed,
+            hint = if (armed && configurable) stringResource(R.string.tip_tap_for_settings) else null,
+        ) {
+            if (armed && configurable) {
+                setConfigForTool(if (configForTool == tool) null else tool)
+            } else {
+                editor.armTool(tool)
+                setConfigForTool(null)
+            }
         }
-        if (!LocalBar.current.vertical && editor.outOfMemory) {
-            Separator()
-            Label(stringResource(R.string.canvas_out_of_memory))
+        if (configForTool == tool) {
+            when (tool) {
+                Tool.SHAPE -> ShapeConfigPopup(editor) { setConfigForTool(null) }
+                Tool.SELECT -> SelectConfigPopup(editor) { setConfigForTool(null) }
+                Tool.TAPE -> TapeConfigPopup(editor) { setConfigForTool(null) }
+                Tool.ERASER -> EraserConfigPopup(editor) { setConfigForTool(null) }
+                else -> ToolConfigPopup(editor, tool) { setConfigForTool(null) }
+            }
         }
-        Spacer(Modifier.padding(horizontal = 2.dp))
     }
 }

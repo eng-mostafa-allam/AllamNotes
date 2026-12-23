@@ -1,0 +1,13 @@
+# Local-only Google Drive OAuth 2.0 credentials for AllamNotes (optional).
+# Copy this file to `drive.properties` (which is gitignored) if you want to
+# pre-fill your own Desktop OAuth Client credentials at build time.
+#
+# Note:
+# - Leaving `drive.properties` absent builds a completely clean APK with empty
+#   defaults; users can enter their own OAuth Client ID and Client Secret
+#   directly inside the app under Settings -> Google Drive Sync.
+# - NEVER commit `drive.properties` or bundle personal OAuth secrets into a
+#   publicly distributed APK.
+
+DRIVE_CLIENT_ID=YOUR_GOOGLE_DESKTOP_OAUTH_CLIENT_ID
+DRIVE_CLIENT_SECRET=YOUR_GOOGLE_DESKTOP_OAUTH_CLIENT_SECRET

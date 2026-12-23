@@ -28,6 +28,7 @@ import com.xnotes.core.model.Room
 import com.xnotes.core.model.Routing
 import com.xnotes.core.model.ShapeItem
 import com.xnotes.core.model.ShapeLabel
+import com.xnotes.core.model.StickyNoteItem
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.SyncMark
 import com.xnotes.core.model.TapeItem
@@ -363,6 +364,7 @@ class DocumentCodec(
                 is ShapeItem -> writeShape(j, item, ids[item])
                 is ConnectorItem -> writeConnector(j, item, ids)
                 is TapeItem -> writeTape(j, item)
+                is StickyNoteItem -> writeSticky(j, item)
                 else -> {} // unrecognized kind: not written
             }
         }
@@ -635,6 +637,29 @@ class DocumentCodec(
         if (t.pattern != TapePattern.SOLID) j.name("pattern").value(t.pattern.id)
         if (t.locked) j.name("locked").value(true)
         t.group?.let { j.name("group").value(it) }
+        j.endObject()
+    }
+
+    /** A sticky note: its expanded rect, pastel colour, text, collapsed state, and attached ink strokes. */
+    private fun writeSticky(j: JsonWrite, s: StickyNoteItem) {
+        j.beginObject()
+        j.name("kind").value(StickyNoteItem.KIND)
+        val snap = s.renderSnapshot()
+        j.name("rect").beginArray().value(snap.rect.x).value(snap.rect.y).value(snap.rect.w).value(snap.rect.h).endArray()
+        j.name("rgba")
+        writeRgba(j, snap.color)
+        if (snap.text.isNotEmpty()) j.name("text").value(snap.text)
+        if (snap.stickyKind != com.xnotes.core.model.StickyKind.FOLDABLE) j.name("skind").value(snap.stickyKind.id)
+        if (snap.stickyStyle != com.xnotes.core.model.StickyStyle.CLASSIC) j.name("sstyle").value(snap.stickyStyle.id)
+        if (snap.effectiveCollapsed) j.name("collapsed").value(true)
+        if (snap.strokes.isNotEmpty()) {
+            j.name("strokes").beginArray()
+            for (st in snap.strokes) writeStroke(j, st)
+            j.endArray()
+        }
+        s.sync?.let { writeSync(j, it) }
+        if (s.locked) j.name("locked").value(true)
+        s.group?.let { j.name("group").value(it) }
         j.endObject()
     }
 
@@ -1154,6 +1179,10 @@ class DocumentCodec(
     private class ItemScratch {
         var locked = false
         var group: Int? = null
+        var collapsed = false
+        var stickyKind: String? = null
+        var stickyStyle: String? = null
+        var stickyStrokes: List<Stroke>? = null
         var kind: String? = null
         var id: Int? = null
         var connector: ConnectorScratch? = null
@@ -1307,6 +1336,10 @@ class DocumentCodec(
                 "pattern" -> s.pattern = stringOrNull(p)
                 "cuts" -> s.cuts = parseCuts(p)
                 "part" -> s.part = rectOrNull(p)?.let { partWithin(it) }
+                "collapsed" -> s.collapsed = boolOr(p, false)
+                "skind" -> s.stickyKind = stringOrNull(p)
+                "sstyle" -> s.stickyStyle = stringOrNull(p)
+                "strokes" -> s.stickyStrokes = parseStickyStrokes(p)
                 else -> p.skipValue()
             }
         }
@@ -1339,6 +1372,7 @@ class DocumentCodec(
                 items.add(if (c != null && s.kind == ShapeItem.KIND) buildConnector(s, c, glue) else buildShape(s))
             }
             TapeItem.KIND -> buildTape(s)?.let { items.add(it) }
+            StickyNoteItem.KIND -> buildSticky(s)?.let { items.add(it) }
             else -> {} // unrecognized kind: skipped (forgiving)
         }
         if (items.size > before) glue.named(items[before], s.id)
@@ -1357,6 +1391,36 @@ class DocumentCodec(
             TapeShape(mode, if (mode == TapeMode.FREEHAND) points else points.take(2), width),
             s.rgba ?: InkPalette.LEGACY,
             TapePattern.fromId(s.pattern),
+        )
+    }
+
+    private fun parseStickyStrokes(p: JsonPull): List<Stroke> {
+        if (p.peek() != JsonPull.Token.BEGIN_ARRAY) {
+            p.skipValue()
+            return emptyList()
+        }
+        val subItems = ArrayList<CanvasItem>()
+        val subPending = ArrayList<Pending>()
+        val subGlue = GlueRead()
+        p.beginArray()
+        while (p.hasNext()) parseItem(p, subItems, subPending, subGlue)
+        p.endArray()
+        return subItems.filterIsInstance<Stroke>()
+    }
+
+    private fun buildSticky(s: ItemScratch): StickyNoteItem? {
+        val r = s.rect ?: return null
+        val kind = com.xnotes.core.model.StickyKind.fromId(s.stickyKind)
+        val style = com.xnotes.core.model.StickyStyle.fromId(s.stickyStyle)
+        return StickyNoteItem(
+            rect = r,
+            color = s.rgba ?: StickyNoteItem.DEFAULT_COLOR,
+            text = s.text,
+            collapsed = if (kind == com.xnotes.core.model.StickyKind.FIXED) false else s.collapsed,
+            strokes = s.stickyStrokes.orEmpty(),
+            stickyKind = kind,
+            stickyStyle = style,
+            measurer = textMeasurer,
         )
     }
 

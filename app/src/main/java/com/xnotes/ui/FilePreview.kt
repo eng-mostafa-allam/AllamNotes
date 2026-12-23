@@ -116,7 +116,12 @@ internal fun FilePreview(b: ExplorerBody, e: BrowseEntry, where: String?, action
             }
             val page: @Composable () -> Unit = {
                 val shape = RoundedCornerShape(3.dp)
-                ThumbImage(img, whole = true, Modifier.size(pageW, pageH).clip(shape).border(1.dp, palette.paperBorder.toComposeColor(), shape))
+                ThumbImage(
+                    img,
+                    whole = true,
+                    Modifier.size(pageW, pageH).clip(shape).border(1.dp, palette.paperBorder.toComposeColor(), shape),
+                    placeholder = if (kind == EntryKind.MARKDOWN) XnotesIcons.markdown else XnotesIcons.file,
+                )
             }
             if (stacked) {
                 Column(verticalArrangement = Arrangement.spacedBy(20.dp)) { page(); details() }

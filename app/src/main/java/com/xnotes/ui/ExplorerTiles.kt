@@ -110,8 +110,12 @@ internal class EntryActions(
     val share: (BrowseEntry) -> Unit,
     val saveCopy: (BrowseEntry) -> Unit,
     val exportPdf: (BrowseEntry) -> Unit,
+    val exportMarkdown: (BrowseEntry) -> Unit,
+    val aiStudy: (BrowseEntry) -> Unit,
+    val mcqExam: (BrowseEntry) -> Unit,
     val convert: (BrowseEntry) -> Unit,
     val preview: (BrowseEntry) -> Unit,
+    val openSideBySide: (BrowseEntry) -> Unit,
 )
 
 /** Everything an explorer layout draws from: the view, what's in it, and how to describe each item. */
@@ -182,6 +186,7 @@ internal fun entryKind(e: BrowseEntry): EntryKind = when {
         DocumentKind.CANVAS -> EntryKind.CANVAS
         DocumentKind.PDF -> EntryKind.PDF
         DocumentKind.DOCX -> EntryKind.DOCX
+        DocumentKind.MARKDOWN -> EntryKind.MARKDOWN
         else -> EntryKind.NOTE
     }
 }
@@ -191,6 +196,7 @@ internal fun kindIcon(k: EntryKind): ImageVector = when (k) {
     EntryKind.NOTE -> XnotesIcons.file
     EntryKind.PDF -> XnotesIcons.pdf
     EntryKind.DOCX -> XnotesIcons.word
+    EntryKind.MARKDOWN -> XnotesIcons.markdown
     EntryKind.CANVAS -> XnotesIcons.canvas
 }
 
@@ -200,6 +206,7 @@ internal fun kindLabel(k: EntryKind): String = when (k) {
     EntryKind.NOTE -> stringResource(R.string.kind_note)
     EntryKind.PDF -> stringResource(R.string.kind_pdf_note)
     EntryKind.DOCX -> stringResource(R.string.kind_word)
+    EntryKind.MARKDOWN -> stringResource(R.string.kind_markdown)
     EntryKind.CANVAS -> stringResource(R.string.kind_canvas)
 }
 
@@ -207,7 +214,8 @@ internal fun kindLabel(k: EntryKind): String = when (k) {
 @Composable
 internal fun EntryThumb(editor: Editor, entry: BrowseEntry, shape: ThumbShape, modifier: Modifier = Modifier) {
     val whole = shape == ThumbShape.PAGE
-    ThumbImage(rememberThumb(editor, entry, whole), whole, modifier)
+    val placeholder = if (entryKind(entry) == EntryKind.MARKDOWN) XnotesIcons.markdown else XnotesIcons.file
+    ThumbImage(rememberThumb(editor, entry, whole), whole, modifier, placeholder = placeholder)
 }
 
 /** The top of [entry]'s first page as a square, or with [whole] the page entire; seeded from memory, null until loaded. */
@@ -239,7 +247,12 @@ internal fun pageFit(ratio: Float, maxW: Dp, maxH: Dp): DpSize =
 
 /** A thumbnail on the page colour: cropped to its top, or with [whole] fitted in entire; a file icon until it loads. */
 @Composable
-internal fun ThumbImage(img: ImageBitmap?, whole: Boolean, modifier: Modifier = Modifier) {
+internal fun ThumbImage(
+    img: ImageBitmap?,
+    whole: Boolean,
+    modifier: Modifier = Modifier,
+    placeholder: ImageVector = XnotesIcons.file,
+) {
     val palette = LocalPalette.current
     Box(modifier.background(palette.paper.toComposeColor())) {
         if (img != null) {
@@ -250,7 +263,7 @@ internal fun ThumbImage(img: ImageBitmap?, whole: Boolean, modifier: Modifier = 
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Icon(XnotesIcons.file, null, tint = palette.textDim.toComposeColor(), modifier = Modifier.size(28.dp).align(Alignment.Center))
+            Icon(placeholder, null, tint = palette.textDim.toComposeColor(), modifier = Modifier.size(28.dp).align(Alignment.Center))
         }
     }
 }
@@ -260,10 +273,11 @@ internal fun ThumbImage(img: ImageBitmap?, whole: Boolean, modifier: Modifier = 
 internal fun ThumbBadges(b: ExplorerBody, e: BrowseEntry, inset: Dp = 8.dp) {
     Box(Modifier.fillMaxSize().padding(inset)) {
         val kind = b.kind(e)
-        if (b.view.showKind && (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.CANVAS)) {
+        if (b.view.showKind && (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.MARKDOWN || kind == EntryKind.CANVAS)) {
             val badge = when (kind) {
                 EntryKind.PDF -> "PDF"
                 EntryKind.DOCX -> "WORD"
+                EntryKind.MARKDOWN -> "MD"
                 else -> stringResource(R.string.kind_canvas)
             }
             TileBadge(kindIcon(kind), badge, Modifier.align(Alignment.BottomStart))
@@ -321,6 +335,7 @@ private fun EntryMenuButton(b: ExplorerBody, e: BrowseEntry, tint: Color, size: 
 internal fun convertLabel(e: BrowseEntry): Int? = if (e.isDir) null else when (DocumentKind.ofName(e.name)) {
     DocumentKind.NOTE, DocumentKind.DOCX -> R.string.convert_to_pdf
     DocumentKind.PDF -> R.string.convert_to_note
+    DocumentKind.MARKDOWN -> R.string.md_viewer_convert_xnote
     else -> null
 }
 
@@ -334,6 +349,9 @@ internal fun EntryMenuFor(b: ExplorerBody, e: BrowseEntry, expanded: Boolean, on
         onShare = if (e.isDir) null else ({ m.share(e) }),
         onSaveCopy = { m.saveCopy(e) },
         onExportPdf = { m.exportPdf(e) },
+        onExportMarkdown = if (e.isDir) null else ({ m.exportMarkdown(e) }),
+        onAiStudy = if (e.isDir) null else ({ m.aiStudy(e) }),
+        onMcqExam = if (e.isDir) null else ({ m.mcqExam(e) }),
         convertLabel = convertLabel(e),
         onConvert = { m.convert(e) },
         onColor = { c -> m.color(e, c) },
@@ -344,6 +362,7 @@ internal fun EntryMenuFor(b: ExplorerBody, e: BrowseEntry, expanded: Boolean, on
         onNameColor = e.color?.let { c -> { m.nameColor(c) } },
         onMoveTo = { m.moveTo(e) },
         onPreview = if (e.isDir) null else ({ m.preview(e) }),
+        onOpenSideBySide = if (e.isDir) null else ({ m.openSideBySide(e) }),
         deleteLabel = b.deleteLabel,
     )
 }
@@ -584,7 +603,7 @@ internal fun ListRow(b: ExplorerBody, e: BrowseEntry, wide: Boolean) {
                 Icon(kindIcon(kind), null, tint = dim, modifier = Modifier.size(16.dp))
                 Text(kindLabel(kind), color = dim, fontSize = 13.sp, maxLines = 1)
             }
-            Text(if (e.isDir || kind == EntryKind.CANVAS) "–" else b.pages(e).takeIf { it > 0 }?.toString() ?: "", color = fg, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.width(LIST_PAGES_W))
+            Text(if (e.isDir || kind == EntryKind.CANVAS || kind == EntryKind.MARKDOWN) "–" else b.pages(e).takeIf { it > 0 }?.toString() ?: "", color = fg, fontSize = 13.sp, textAlign = TextAlign.End, modifier = Modifier.width(LIST_PAGES_W))
             Text(
                 if (e.isDir) b.counts[e.documentUri]?.let { itemsLabel(b.words, it) } ?: "" else formatSize(e.size),
                 color = if (e.isDir) dim else fg, fontSize = 13.sp, textAlign = TextAlign.End, maxLines = 1,
@@ -629,7 +648,12 @@ internal fun GalleryItem(b: ExplorerBody, e: BrowseEntry, shelf: Dp) {
                 if (pages > 8) Box(Modifier.offset(8.dp, 0.dp).size(pageW, pageH).clip(sheet).background(palette.paper.toComposeColor()).border(1.dp, edge, sheet))
                 if (pages > 1) Box(Modifier.offset(4.dp, 4.dp).size(pageW, pageH).clip(sheet).background(palette.paper.toComposeColor()).border(1.dp, edge, sheet))
                 Box(Modifier.offset(0.dp, 8.dp).size(pageW, pageH).clip(sheet).border(if (selected) 2.dp else 1.dp, edge, sheet)) {
-                    ThumbImage(img, whole = true, Modifier.fillMaxSize())
+                    ThumbImage(
+                        img,
+                        whole = true,
+                        Modifier.fillMaxSize(),
+                        placeholder = if (kind == EntryKind.MARKDOWN) XnotesIcons.markdown else XnotesIcons.file,
+                    )
                     if (selected) Box(Modifier.fillMaxSize().background(palette.selectionBackground.withAlpha(77).toComposeColor()))
                     if (selecting) CheckRing(selected, Modifier.align(Alignment.TopStart).padding(6.dp))
                     ExportRing(e, Modifier.align(Alignment.TopEnd).padding(6.dp))
@@ -644,12 +668,13 @@ internal fun GalleryItem(b: ExplorerBody, e: BrowseEntry, shelf: Dp) {
         }
         Spacer(Modifier.height(3.dp))
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
-            if (b.view.showKind && (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.CANVAS)) {
+            if (b.view.showKind && (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.MARKDOWN || kind == EntryKind.CANVAS)) {
                 Icon(kindIcon(kind), null, tint = palette.textDim.toComposeColor(), modifier = Modifier.size(13.dp))
             }
             val count = when {
                 !b.view.showPages -> null
                 kind == EntryKind.CANVAS -> stringResource(R.string.kind_canvas)
+                kind == EntryKind.MARKDOWN -> "MD"
                 pages > 0 -> pluralStringResource(R.plurals.pages_count, pages, pages)
                 else -> null
             }
@@ -679,10 +704,11 @@ internal fun TimelineCard(b: ExplorerBody, e: BrowseEntry, side: Dp) {
             if (selected) Box(Modifier.fillMaxSize().background(palette.selectionBackground.withAlpha(77).toComposeColor()))
             if (b.view.showKind) {
                 val kind = b.kind(e)
-                if (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.CANVAS) {
+                if (kind == EntryKind.PDF || kind == EntryKind.DOCX || kind == EntryKind.MARKDOWN || kind == EntryKind.CANVAS) {
                     val badge = when (kind) {
                         EntryKind.PDF -> "PDF"
                         EntryKind.DOCX -> "WORD"
+                        EntryKind.MARKDOWN -> "MD"
                         else -> stringResource(R.string.kind_canvas)
                     }
                     TileBadge(kindIcon(kind), badge, Modifier.align(Alignment.BottomStart).padding(6.dp))
@@ -863,7 +889,12 @@ internal fun PinnedCard(b: ExplorerBody, e: BrowseEntry, whole: Boolean) {
             val sheet = RoundedCornerShape(3.dp)
             Box(Modifier.size(width, width / A4_RATIO), contentAlignment = Alignment.BottomStart) {
                 Box(Modifier.size(pageW, pageH).clip(sheet).border(if (selected) 2.dp else 1.dp, if (selected) palette.accent.toComposeColor() else (code ?: palette.paperBorder.toComposeColor()), sheet)) {
-                    ThumbImage(img, whole = true, Modifier.fillMaxSize())
+                    ThumbImage(
+                        img,
+                        whole = true,
+                        Modifier.fillMaxSize(),
+                        placeholder = if (b.kind(e) == EntryKind.MARKDOWN) XnotesIcons.markdown else XnotesIcons.file,
+                    )
                     if (selected) Box(Modifier.fillMaxSize().background(palette.selectionBackground.withAlpha(77).toComposeColor()))
                     ThumbBadges(b, e, 6.dp)
                     if (selecting) CheckRing(selected, Modifier.align(Alignment.TopStart).padding(6.dp))

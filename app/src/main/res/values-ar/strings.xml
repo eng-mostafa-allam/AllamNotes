@@ -1,0 +1,258 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Item 28: AI Resilience & Localized Friendly Error Messages -->
+    <string name="ai_err_network">تعذّر الاتصال بالإنترنت أو الاتصال بطيء — حاول مرة أخرى.</string>
+    <string name="ai_err_auth">مفتاح API غير صالح أو غير مصرّح له — راجع إعدادات AI.</string>
+    <string name="ai_err_model_not_found">اسم الموديل غير صحيح — راجع Model ID في إعدادات AI.</string>
+    <string name="ai_err_rate_limit">تم تجاوز حد الطلبات — جرّب بعد قليل أو أضف مزوّداً بديلاً.</string>
+    <string name="ai_err_server_busy">يوجد ضغط مؤقت على خادم AI — حاول مرة أخرى بعد قليل.</string>
+    <string name="ai_err_context_too_long">الملف أطول من حد سياق الموديل — جرّب نطاق صفحات أصغر.</string>
+    <string name="ai_err_no_api">لا يوجد مفتاح AI مُعدّ — أضف مفتاح API في إعدادات AI.</string>
+    <string name="ai_err_no_vision_api">لا يوجد مزوّد يدعم الصور (Vision) — فعّل “Supports Vision” في إعدادات AI.</string>
+    <string name="ai_err_no_readable_text">لا يوجد نص مقروء — جرّب وضع Smart Hybrid أو Full with Handwriting.</string>
+    <string name="ai_err_bad_response">وصل رد غير متوقع من الموديل — حاول مرة أخرى.</string>
+    <string name="ai_err_unknown">تعذّر إكمال طلب AI — راجع الاتصال أو إعدادات API.</string>
+    <string name="ai_err_failed">فشل التنظيم التلقائي: %1$s</string>
+    <string name="md_job_cancelled_cached">تم الإلغاء. الصفحات المستخرجة محفوظة في الكاش للاستكمال.</string>
+
+    <!-- Item 29: Quick Ask AI from Screenshot & Lasso Menus -->
+    <string name="ask_ai">اسأل AI</string>
+    <string name="ask_ai_title">اسأل AI</string>
+    <string name="ask_ai_captured_badge">منطقة مقصوصة (%1$d × %2$d)</string>
+    <string name="ask_ai_chip_translate_ar">ترجم للعربي</string>
+    <string name="ask_ai_chip_explain">اشرح ببساطة</string>
+    <string name="ask_ai_chip_solve">حلّ خطوة بخطوة</string>
+    <string name="ask_ai_chip_extract">استخرج النص/المعادلة</string>
+    <string name="ask_ai_custom_hint">اكتب سؤالك حول هذا الجزء…</string>
+    <string name="ask_ai_include_page_context">إضافة سياق نص الصفحة الحالية</string>
+    <string name="ask_ai_send">اسأل</string>
+    <string name="ask_ai_thinking">جاري سؤال %1$s…</string>
+    <string name="ask_ai_thinking_generic">جاري التفكير…</string>
+    <string name="ask_ai_copy">نسخ</string>
+    <string name="ask_ai_copied">تم نسخ الإجابة.</string>
+    <string name="ask_ai_insert_page">إدراج كملاحظة في الصفحة</string>
+    <string name="ask_ai_inserted">تم إدراج ملاحظة AI في الصفحة.</string>
+    <string name="ask_ai_no_vision_banner">لا يوجد API يدعم الصور (Vision). افتح إعدادات AI وفعّل “Supports Vision” على موديل مناسب (مثل Gemini أو OpenRouter).</string>
+    <string name="ask_ai_err_capture">تعذّر التقاط صورة المنطقة المحددة.</string>
+    <string name="ask_ai_cancelled">تم الإلغاء.</string>
+    <string name="ask_ai_followup_hint">اسأل سؤالاً تكميلياً…</string>
+    <string name="ask_ai_send_followup">إرسال</string>
+    <string name="ask_ai_new_chat">محادثة جديدة</string>
+    <string name="ask_ai_expand">تكبير</string>
+    <string name="ask_ai_restore">استعادة</string>
+    <string name="ask_ai_minimize">تصغير</string>
+    <string name="ask_ai_resume_chat">العودة للمحادثة</string>
+    <string name="ask_ai_tap_to_zoom">اضغط للتكبير</string>
+    <string name="ask_ai_preview_title">الصورة المقصوصة</string>
+    <string name="ask_ai_retry">إعادة المحاولة</string>
+
+    <!-- Item 30: AI Role Hint (Optional Lightweight Preference) -->
+    <string name="pref_ai_role_label">تفضيل الدور (اختياري)</string>
+    <string name="pref_ai_role_any">عام (افتراضي)</string>
+    <string name="pref_ai_role_fast">سريع (اسأل AI والتنظيم)</string>
+    <string name="pref_ai_role_heavy">ثقيل (الملخصات والخرائط)</string>
+    <string name="pref_ai_role_badge_fast">سريع</string>
+    <string name="pref_ai_role_badge_heavy">ثقيل</string>
+
+    <!-- Multi-file Markdown / mixed import feedback -->
+    <plurals name="imported_markdown_files">
+        <item quantity="one">تم استيراد ملف Markdown واحد</item>
+        <item quantity="other">تم استيراد %d ملفات Markdown</item>
+    </plurals>
+    <plurals name="imported_files">
+        <item quantity="one">تم استيراد ملف واحد</item>
+        <item quantity="other">تم استيراد %d ملفات</item>
+    </plurals>
+
+    <!-- Item 25: Interactive Drive Sync Preview Selection -->
+    <string name="drive_sync_preview_title">معاينة المزامنة</string>
+    <string name="drive_sync_start_count_btn">مزامنة (%1$d)</string>
+    <string name="drive_sync_select_all">تحديد الكل</string>
+    <string name="drive_sync_deselect_all">إلغاء الكل</string>
+    <string name="drive_sync_exclude_deletes">استبعاد الحذف</string>
+    <string name="drive_sync_selected_summary">محدد %1$d من %2$d</string>
+    <string name="drive_sync_dep_auto_unchecked">تم أيضاً إلغاء تحديد %1$d عملية تابعة تلقائياً.</string>
+    <string name="drive_sync_dep_auto_checked">تم أيضاً تحديد %1$d عملية لازمة تلقائياً.</string>
+    <string name="drive_sync_filter_all">الكل (%1$d)</string>
+    <string name="drive_sync_filter_delete">حذف (%1$d)</string>
+    <string name="drive_sync_filter_conflict">تعارض (%1$d)</string>
+    <string name="drive_sync_filter_upload">رفع (%1$d)</string>
+    <string name="drive_sync_filter_download">تنزيل (%1$d)</string>
+    <string name="drive_sync_filter_move">نقل (%1$d)</string>
+    <string name="drive_sync_show_all">عرض الكل (%1$d إضافي)</string>
+    <string name="drive_sync_preview_empty_filter">لا توجد عناصر في هذا التصنيف.</string>
+    <string name="drive_sync_preview_initial_note">المزامنة الأولى: لن يُحذف أي ملف من أي طرف.</string>
+    <string name="drive_sync_preview_local_delete_warn">سيُنقل %1$d عنصر محذوف من Drive إلى سلة التطبيق (قابل للاستعادة).</string>
+    <string name="drive_sync_preview_annotated_warn">%1$d منها تحتوي على كتابة يدوية — قابلة للاستعادة من سلة التطبيق.</string>
+    <string name="drive_sync_preview_conflict_note">تُحفظ نسخ التعارض بجانب الملف الأصلي باسم “filename (conflict).pdf” حتى لا يُمسّ خطك أو نسخة Drive.</string>
+
+    <!-- Item 33: Zero-Typing Model Suggestions, Duplicate, Test Ping & Recommended List -->
+    <string name="pref_ai_duplicate_api">نسخ المزوّد</string>
+    <string name="pref_ai_test_btn">اختبار</string>
+    <string name="pref_ai_testing">جاري الاختبار…</string>
+    <string name="pref_ai_test_ok">✓ شغال (%1$d مللي ثانية)</string>
+    <string name="pref_ai_test_fail">✕ %1$s</string>
+    <string name="pref_ai_suggested_models">موديلات مقترحة (اضغط للتعبئة):</string>
+    <string name="pref_ai_apply_recommended">تطبيق القائمة المقترحة بمفاتيحك</string>
+    <string name="pref_ai_recommended_need_keys">أضف مفتاح Gemini أو Groq أو OpenRouter أولاً.</string>
+    <string name="pref_ai_recommended_confirm_title">تطبيق القائمة المقترحة؟</string>
+    <string name="pref_ai_recommended_confirm_body">سيتم ترتيب القائمة التالية تلقائياً باستخدام مفاتيحك المحفوظة حالياً (مع الاحتفاظ بأي إعداد DeepSeek أو Custom):</string>
+    <string name="pref_ai_recommended_confirm_btn">تطبيق القائمة</string>
+    <string name="pref_ai_recommended_applied">تم تطبيق القائمة المقترحة (%1$d موديل).</string>
+
+    <!-- Item 32 & 24 Phase 2: Hierarchical Mind Map Layout & Infinite .xcanvas Save Format -->
+    <string name="study_layout_dir">التخطيط:</string>
+    <string name="study_visual_style">النمط البصري:</string>
+    <string name="study_visual_auto">تلقائي</string>
+    <string name="study_visual_mind_map">خريطة ذهنية</string>
+    <string name="study_visual_flowchart">مخطط تدفّق</string>
+    <string name="study_visual_timeline">خط زمني</string>
+    <string name="study_visual_comparison">مقارنة</string>
+    <string name="study_dir_top_down">هرمية</string>
+    <string name="study_dir_rtl">أفقية ←</string>
+    <string name="study_dir_ltr">أفقية →</string>
+    <string name="study_dir_bilateral">ثنائية</string>
+    <string name="study_save_format_xcanvas">لوحة لانهائية (.xcanvas)</string>
+    <string name="study_save_format_xcanvas_hint">لوحة لانهائية بزوم حر وعلامات لكل محور — تتزامن مع Drive كـ .pdf أحادي الاتجاه.</string>
+    <string name="study_save_format_xnote">ملاحظة (.xnote · محلية)</string>
+    <string name="study_save_format_pdf">PDF (.pdf · مزامنة Drive)</string>
+    <string name="study_save_xcanvas">حفظ كـ .xcanvas</string>
+    <string name="study_saving_xcanvas">جاري حفظ .xcanvas…</string>
+    <string name="study_saved_xcanvas">تم حفظ اللوحة اللانهائية: %1$s</string>
+    <string name="study_err_save_xcanvas">تعذّر حفظ خريطة اللوحة اللانهائية.</string>
+
+    <!-- Built-in Stickers -->
+    <string name="stickers_builtin">ملصقات جاهزة</string>
+    <string name="stickers_custom">ملصقاتي</string>
+
+    <!-- Collapsible Sticky Notes -->
+    <string name="insert_sticky_note">ملاحظة لاصقة</string>
+    <string name="sticky_note_pick_color">اختر لون الملاحظة اللاصقة</string>
+    <string name="sticky_note_picker_title">ملاحظة لاصقة جديدة</string>
+    <string name="sticky_note_kind_foldable">قابلة للطي</string>
+    <string name="sticky_note_kind_fixed">ثابتة</string>
+    <string name="sticky_note_style_caption">الستايل</string>
+    <string name="sticky_note_color_caption">اللون</string>
+    <string name="sticky_note_insert_btn">إدراج</string>
+    <string name="sticky_style_classic">كلاسيك</string>
+    <string name="sticky_style_tape">شريط لاصق</string>
+    <string name="sticky_style_lined">مسطّر</string>
+    <string name="sticky_style_grid">مربعات</string>
+    <string name="sticky_style_dotted">منقّط</string>
+    <string name="sticky_style_index_card">بطاقة فهرسة</string>
+    <string name="sticky_style_torn">ورق ممزّق</string>
+    <string name="sticky_style_spiral">سلك حلزوني</string>
+    <string name="sticky_style_minimal">بسيط</string>
+    <string name="sticky_note_edit_title">ملاحظة لاصقة</string>
+    <string name="sticky_note_placeholder">اكتب نصاً أو ماركداون ومعادلات $LaTeX$، أو أغلق واكتب بالقلم…</string>
+    <string name="sticky_note_collapse_pin">تصغير لنقطة</string>
+    <string name="sticky_note_clear_ink">مسح الحبر</string>
+    <string name="sticky_note_ink_hint">تلميح: تدعم الماركداون ومعادلات $LaTeX$ والكتابة بالقلم داخل الملاحظة.</string>
+
+    <!-- AI Resilience, Test All & Gap-Checker Transparency -->
+    <string name="pref_ai_test_all_btn">اختبار الكل</string>
+    <string name="pref_ai_test_all_cancel">إلغاء الاختبار</string>
+    <string name="pref_ai_test_all_summary">%1$d ناجح · %2$d فشل</string>
+    <string name="pref_ai_test_all_progress">جاري اختبار %1$d / %2$d…</string>
+    <string name="study_gap_badge_full_source">تمت المراجعة مقابل: المصدر الكامل</string>
+    <string name="study_gap_badge_outline_only">تمت المراجعة مقابل: العناوين فقط</string>
+    <string name="study_gap_badge_draft_only">تمت المراجعة مقابل: المسودة فقط</string>
+    <string name="study_output_length_warn">وصل الموديل للحد الأقصى لطول الإجابة حتى بعد الاستكمال التلقائي؛ جرّب تقسيم الصفحات لنطاقات أصغر لتفاصيل كاملة.</string>
+
+    <!-- PDF Figure Cropper & Canvas Empty PDF Export -->
+    <string name="study_attach_pdf_figure">إرفاق رسمة PDF</string>
+    <string name="study_pdf_figure_title">إرفاق رسمة توضيحية من PDF</string>
+    <string name="study_pdf_figure_page">صفحة %1$d / %2$d</string>
+    <string name="study_pdf_figure_top">الأعلى (%1$d%%)</string>
+    <string name="study_pdf_figure_bottom">الأسفل (%1$d%%)</string>
+    <string name="study_pdf_figure_insert">إدراج الرسمة</string>
+    <string name="study_pdf_figure_target_node">إرفاق بالفرع:</string>
+    <string name="study_pdf_figure_added">تم إرفاق الرسمة من صفحة %1$d.</string>
+    <string name="canvas_export_pdf_empty">اللوحة اللانهائية فارغة تماماً — أضف محتوى قبل التصدير إلى PDF.</string>
+    <string name="mcq_exam_action">امتحان MCQ</string>
+    <string name="mcq_hub_action">بنك الامتحانات والأخطاء</string>
+    <string name="mcq_setup_title">إعداد امتحان MCQ</string>
+    <string name="mcq_start">بدء</string>
+    <string name="mcq_resume">استكمال</string>
+    <string name="mcq_resume_card">استكمال من المقطع %1$d من %2$d</string>
+    <string name="mcq_mode">نوع الامتحان</string>
+    <string name="mcq_full_outline">امتحان شامل حسب الفهرس</string>
+    <string name="mcq_quick_quiz">اختبار سريع (5–10 أسئلة)</string>
+    <string name="mcq_extraction_mode">وضع استخراج النص</string>
+    <string name="mcq_language">لغة الأسئلة</string>
+    <string name="mcq_auto">تلقائي حسب المصدر</string>
+    <string name="mcq_arabic">العربية</string>
+    <string name="mcq_english">English</string>
+    <string name="mcq_hub_title">بنك الامتحانات وكراسة الأخطاء</string>
+    <string name="mcq_saved_exams">الامتحانات المحفوظة</string>
+    <string name="mcq_mistakes_bank">كراسة الأخطاء</string>
+    <string name="mcq_active_mistakes">%1$d خطأ نشط</string>
+    <string name="mcq_test_my_mistakes">امتحنني في أخطائي</string>
+    <string name="mcq_exam_title">امتحان MCQ</string>
+    <string name="mcq_practice_mode">تدريب فوري</string>
+    <string name="mcq_exam_mode">امتحان حقيقي</string>
+    <string name="mcq_bookmark">حفظ</string>
+    <string name="mcq_unbookmark">إزالة الحفظ</string>
+    <string name="mcq_correct">إجابة صحيحة</string>
+    <string name="mcq_wrong">إجابة خاطئة</string>
+    <string name="mcq_page_number">ص. %1$d</string>
+    <string name="mcq_cached_pages">الصفحات المكيشة: %1$d / %2$d</string>
+    <string name="mcq_empty_exams">لا توجد امتحانات محفوظة بعد. اختر ملفات من المتصفح لإنشاء امتحان.</string>
+    <string name="mcq_job_summary">%1$s • %2$d سؤال • %3$s</string>
+    <string name="mcq_delete">حذف</string>
+    <string name="mcq_delete_confirm_title">حذف الامتحان؟</string>
+    <string name="mcq_delete_confirm_body">هل تريد حذف "%1$s" وجميع أسئلته ومحاولاته؟</string>
+    <string name="mcq_all_subjects">كل المواد</string>
+    <string name="mcq_bookmarked_count">%1$d سؤال محفوظ</string>
+    <string name="mcq_empty_mistakes">لا توجد أخطاء أو أسئلة محفوظة بعد.</string>
+    <string name="mcq_bookmarked_title">الأسئلة المحفوظة</string>
+    <string name="mcq_result_title">نتيجة الامتحان</string>
+    <string name="mcq_submit">تسليم الامتحان</string>
+    <string name="mcq_score">النتيجة: %1$d%% (%2$d من %3$d محلول)</string>
+    <string name="mcq_topic_analysis">التحليل حسب الموضوع:</string>
+    <string name="mcq_difficulty_analysis">التحليل حسب الصعوبة:</string>
+    <string name="mcq_analysis_row">• %1$s: %2$d / %3$d</string>
+    <string name="mcq_review_exam_errors">راجع أخطاء هذا الامتحان</string>
+    <string name="mcq_seconds_per_question">ثانية / سؤال</string>
+    <string name="mcq_timer">الوقت المتبقي: %1$02d:%2$02d</string>
+    <string name="mcq_question_progress">سؤال %1$d من %2$d</string>
+    <string name="mcq_source_badge">%1$s • ص. %2$d • %3$s</string>
+    <string name="mcq_previous">السابق</string>
+    <string name="mcq_resume_sources_missing">تعذر الاستكمال: ملفات المصدر غير متوفرة.</string>
+    <string name="mcq_result_ready_pill">امتحان MCQ جاهز</string>
+    <string name="mcq_share_pdf">مشاركة PDF</string>
+    <string name="mcq_save_pdf">حفظ PDF</string>
+    <string name="mcq_pdf_saved">تم حفظ ملف PDF: %1$s</string>
+    <string name="mcq_pdf_err_share">تعذرت مشاركة ملف الامتحان كـ PDF.</string>
+    <string name="mcq_pdf_err_save">تعذر حفظ ملف الامتحان كـ PDF في المجلد الحالي.</string>
+    <string name="margin_action">الهامش الذكي البصري</string>
+    <string name="margin_action_subtitle">رسومات وبطاقات مذاكرة في هامش كل صفحة</string>
+    <string name="margin_setup_title">الهامش الذكي البصري</string>
+    <string name="margin_start">بدء</string>
+    <string name="margin_ready_card_title">الهامش الجاهز مكتمل (%1$d صفحة)</string>
+    <string name="margin_ready_card_detail">جهة %1$s • عرض %2$d%%</string>
+    <string name="margin_apply_now">تطبيق الهامش الجاهز الآن</string>
+    <string name="margin_resume_card">استكمال من صفحة %1$d من %2$d</string>
+    <string name="margin_side_label">جهة الهامش</string>
+    <string name="margin_side_right">يمين</string>
+    <string name="margin_side_left">يسار</string>
+    <string name="margin_width_label">عرض الهامش</string>
+    <string name="margin_language_label">لغة الهامش</string>
+    <string name="margin_card_kind_label">نوع بطاقة المذاكرة</string>
+    <string name="margin_card_fixed">ثابتة (مفتوحة دائماً)</string>
+    <string name="margin_card_foldable">قابلة للطي</string>
+    <string name="margin_ready_dialog_title">الهامش الذكي جاهز</string>
+    <string name="margin_apply_to_file_now">تطبيق على الملف الآن</string>
+    <string name="margin_applying">جارٍ تطبيق الهوامش…</string>
+    <string name="margin_ready_summary">تم تجهيز %1$d صفحة • %2$d رسمة بصرية • هامش %3$s (%4$d%%)</string>
+    <string name="margin_open_file_to_apply_hint">افتح الملف "%1$s" واضغط على "الهامش الذكي البصري" للتطبيق الفوري.</string>
+    <string name="margin_result_ready_pill">الهامش الذكي جاهز</string>
+    <string name="ai_bg_completed_margin">الهامش الذكي البصري جاهز — اضغط على الشارة للتطبيق</string>
+    <string name="margin_err_no_open_paged_file">افتح ملف PDF أو نوتة قابلة للتعديل أولاً لاستخدام الهامش الذكي.</string>
+    <string name="margin_applied_success">تم تطبيق الهامش الذكي على %1$d صفحة.</string>
+    <string name="margin_applied_with_skipped">تم التطبيق على %1$d صفحة (وتخطي %2$d صفحة بها محتوى هامش بالفعل).</string>
+    <string name="margin_all_skipped">تم تخطي %1$d صفحة لوجود محتوى في هامشها بالفعل.</string>
+    <string name="margin_apply_error">تعذر تطبيق الهامش الذكي على هذا الملف.</string>
+    <string name="close">إغلاق</string>
+    <string name="next">التالي</string>
+</resources>

@@ -245,6 +245,43 @@ object OverlayTessellator {
     }
 
     /**
+     * The screenshot tool's capture rectangle: dashed outline while sweeping or frozen, plus the
+     * eight square resize handles once frozen ([showHandles] = true).
+     */
+    fun screenshot(
+        rect: Rect,
+        showHandles: Boolean,
+        zoom: Double,
+        accent: Rgba,
+        tolerance: Double,
+        devicePxPerDp: Double = 1.0,
+    ): List<MeshPart> {
+        if (zoom <= 0.0 || (rect.w <= 0.0 && rect.h <= 0.0)) return emptyList()
+        val outline = MeshBuilder()
+        val corners = listOf(
+            Pt(rect.left, rect.top),
+            Pt(rect.right, rect.top),
+            Pt(rect.right, rect.bottom),
+            Pt(rect.left, rect.bottom),
+        )
+        dashInto(outline, corners, OUTLINE_PX / zoom / 2.0, closed = true, zoom = zoom, devicePxPerDp = devicePxPerDp, tolerance = tolerance)
+        val parts = ArrayList<MeshPart>(2)
+        if (!outline.isEmpty) parts.add(MeshPart(outline.build(), accent, InkPass.OPAQUE))
+        if (showHandles && rect.w > 0.0 && rect.h > 0.0) {
+            val marks = MeshBuilder()
+            val handleHalf = HANDLE_PX / zoom / 2.0
+            for (h in com.xnotes.canvas.ResizeMath.boxHandles(rect)) {
+                marks.rect(h.content.x - handleHalf, h.content.y - handleHalf, handleHalf * 2.0, handleHalf * 2.0)
+            }
+            if (!marks.isEmpty) parts.add(MeshPart(marks.build(), accent, InkPass.OPAQUE))
+        }
+        return parts
+    }
+
+    fun screenshotBounds(rect: Rect, zoom: Double): Rect =
+        rect.outset((HANDLE_PX + OUTLINE_PX) / maxOf(zoom, 1e-9))
+
+    /**
      * The lasso as drawn so far: a dashed, open line that stays where the pen put it.
      *
      * Open because the loop is the pen's, not a shape: drawing a chord back to the start would

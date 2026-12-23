@@ -11,8 +11,10 @@ import com.xnotes.core.infinite.InfiniteDocument
 import com.xnotes.core.infinite.Waypoint
 import com.xnotes.core.model.AudioData
 import com.xnotes.core.model.AudioItem
+import com.xnotes.core.model.BoxStyle
 import com.xnotes.core.model.ConnectorEnd
 import com.xnotes.core.model.ConnectorItem
+import com.xnotes.core.model.Glue
 import com.xnotes.core.model.ImageData
 import com.xnotes.core.model.ImageItem
 import com.xnotes.core.model.PagePattern
@@ -20,7 +22,11 @@ import com.xnotes.core.model.Rgba
 import com.xnotes.core.model.Routing
 import com.xnotes.core.model.ShapeItem
 import com.xnotes.core.pal.FontFace
+import com.xnotes.core.model.TextItem
 import com.xnotes.core.model.TextStyle
+import com.xnotes.core.text.MarkdownParser
+import com.xnotes.platform.MindMapCanvasBuilder
+import com.xnotes.platform.MindMapTreeParser.MindMapNode
 import com.xnotes.core.model.ShapeLabel
 import com.xnotes.core.model.Stroke
 import com.xnotes.core.model.SyncMark
@@ -310,7 +316,7 @@ class CanvasCodecTest {
         assertTrue(taper.config.taperEnabled)
         assertEquals(ToolDefaults.DEFAULT_TAPER_TIP, taper.config.taperMinFactor, 1e-9)
         val hl = back.items[5] as Stroke
-        assertEquals(0.90, hl.config.highlighterAlpha, 1e-9)
+        assertEquals(ToolDefaults.configFor(Tool.HIGHLIGHTER).highlighterAlpha, hl.config.highlighterAlpha, 1e-9)
         val dashed = back.items[1] as Stroke
         assertEquals(10.0, dashed.config.dashLength, 1e-9)
         assertEquals(8.0, dashed.config.dashGap, 1e-9)
@@ -497,7 +503,7 @@ class CanvasCodecTest {
             """{"format":"xcanvas","items":[
                {"kind":"hologram","fancy":true},
                {"kind":"stroke","tool":"pen","samples":[[1,2,1]]},
-               {"kind":"text","text":"nope"}
+               {"kind":"sticky_3d","text":"nope"}
             ]}""",
         )
         assertEquals(1, doc.itemCount)
@@ -1072,5 +1078,105 @@ class CanvasCodecTest {
         assertEquals(TapeItem.DEFAULT_WIDTH, odd.shape.width, 0.0)
         assertEquals(TapePattern.SOLID, odd.pattern)
         assertEquals(2, doc.items.size)
+    }
+
+    @Test fun textItemRoundTripsWithRichFlowBoxStyleAndAutoColor() {
+        val measurer = FakeTextMeasurer()
+        val richFlow = TextItem.boxFlow(rgba = null, pointSize = 14.0, face = FontFace.SERIF).apply {
+            paragraphs.addAll(MarkdownParser.parse("## Heading\n- **Bold** detail with \$x^2 + y^2\$"))
+        }
+        val card = TextItem(Pt(120.0, 240.0), width = 320.0, autoWidth = false, flow = richFlow, measurer = measurer).apply {
+            box = BoxStyle(
+                fill = Rgba(37, 118, 210, 48),
+                border = Rgba(37, 118, 210, 220),
+                borderWidth = 2.5,
+                corner = 14.0,
+            )
+            locked = true
+            group = 7
+            sync = SyncMark(3, 4500)
+        }
+        val explicit = TextItem(Pt(-40.0, 50.0), width = 180.0, text = "Plain label", rgba = Rgba(220, 40, 40, 255), pointSize = 16.0, face = FontFace.MONO, measurer = measurer, autoWidth = true)
+
+        val doc = InfiniteDocument()
+        doc.addAll(listOf(card, explicit))
+
+        val back = roundTrip(doc)
+        assertEquals(2, back.itemCount)
+
+        val cardBack = back.items[0] as TextItem
+        assertEquals(Pt(120.0, 240.0), cardBack.pos)
+        assertEquals(320.0, cardBack.width, 1e-6)
+        assertFalse(cardBack.autoWidth)
+        assertNull("auto_color=true must keep flow.defaultColor null", cardBack.flow.defaultColor)
+        assertEquals(14.0, cardBack.pointSize, 1e-6)
+        assertEquals(FontFace.SERIF, cardBack.face)
+        assertEquals(card.box, cardBack.box)
+        assertTrue(cardBack.locked)
+        assertEquals(7, cardBack.group)
+        assertEquals(SyncMark(3, 4500), cardBack.sync)
+        assertTrue("Rich paragraphs must round-trip", cardBack.flow.paragraphs.size >= 2)
+        assertTrue("Bold run preserved", cardBack.flow.paragraphs.any { p -> p.runs.any { it.style.bold } })
+        assertTrue("Math run preserved", cardBack.flow.paragraphs.any { p -> p.runs.any { it.style.math } })
+
+        val plainBack = back.items[1] as TextItem
+        assertEquals(Pt(-40.0, 50.0), plainBack.pos)
+        assertTrue(plainBack.autoWidth)
+        assertEquals("Plain label", plainBack.text)
+        assertEquals(Rgba(220, 40, 40, 255), plainBack.flow.defaultColor)
+        assertEquals(FontFace.MONO, plainBack.face)
+    }
+
+    @Test fun connectorGluedToTextItemsRoundTripsOnCanvas() {
+        val measurer = FakeTextMeasurer()
+        val a = TextItem(Pt(100.0, 100.0), width = 200.0, text = "Root Topic", measurer = measurer)
+        val b = TextItem(Pt(100.0, 320.0), width = 200.0, text = "Child Topic", measurer = measurer)
+        val startAt = Glue.point(a, MindMapCanvasBuilder.PORT_BOTTOM)!!.at
+        val endAt = Glue.point(b, MindMapCanvasBuilder.PORT_TOP)!!.at
+        val conn = ConnectorItem(
+            routing = Routing.ROUNDED,
+            start = ConnectorEnd(startAt, a, MindMapCanvasBuilder.PORT_BOTTOM),
+            end = ConnectorEnd(endAt, b, MindMapCanvasBuilder.PORT_TOP),
+            strokeRgba = Rgba(37, 118, 210, 220),
+            strokeWidth = 3.0,
+        ).apply {
+            elbow = Elbow(Axis.V, doubleArrayOf(220.0))
+        }
+
+        val doc = InfiniteDocument()
+        doc.addAll(listOf(conn, a, b))
+
+        val back = roundTrip(doc)
+        assertEquals(3, back.itemCount)
+        val cBack = back.items[0] as ConnectorItem
+        val aBack = back.items[1] as TextItem
+        val bBack = back.items[2] as TextItem
+        assertSame(aBack, cBack.start.target)
+        assertSame(bBack, cBack.end.target)
+        assertEquals(MindMapCanvasBuilder.PORT_BOTTOM, cBack.start.point)
+        assertEquals(MindMapCanvasBuilder.PORT_TOP, cBack.end.point)
+        assertEquals(Routing.ROUNDED, cBack.routing)
+        assertEquals(Axis.V, cBack.elbow.first)
+        assertArrayEquals(doubleArrayOf(220.0), cBack.elbow.coords, 1e-6)
+    }
+
+    @Test fun mindMapCanvasRoundTripsCardsConnectorsAndWaypoints() {
+        val tree = MindMapNode(
+            id = "n0",
+            title = "Thermodynamics",
+            children = listOf(
+                MindMapNode("n1", "First Law", listOf("Energy conservation"), listOf(MindMapNode("n1a", "Enthalpy", listOf("\$H = U + PV\$")))),
+                MindMapNode("n2", "Second Law", listOf("Entropy increases")),
+            ),
+        )
+        val built = MindMapCanvasBuilder.buildMindMapCanvas(tree, FakeTextMeasurer(), title = "Thermo Map")
+        val back = roundTrip(built.document)
+
+        assertEquals(PagePattern.DOTS, back.background.pattern)
+        assertNull("lastView stays null so first open auto-fits", back.lastView)
+        assertEquals(built.document.waypoints, back.waypoints)
+        assertEquals(built.connectors.size, back.items.count { it is ConnectorItem })
+        assertEquals(built.cards.size, back.items.count { it is TextItem })
+        assertTrue(back.items.filterIsInstance<ConnectorItem>().all { it.start.target is TextItem && it.end.target is TextItem })
     }
 }

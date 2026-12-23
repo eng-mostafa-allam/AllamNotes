@@ -83,6 +83,9 @@ class ShapeItem(
     /** How the kind's drawing is mirrored inside the box, before [rotation] turns it; always none for line, arrow and free outlines. */
     var flip: Flip = Flip.NONE
 
+    /** True when this shape was created via hold-to-snap (Shape Snapping), distinguishing it from freehand/tool shapes. */
+    var isShapeSnapped: Boolean = false
+
     /** The typed label: centred in a closed kind's text rect and turning with it, or upright on an open kind's line; null for none. */
     override var label: ShapeLabel? = null
 

@@ -66,6 +66,7 @@ class Marker(
     val text: String? = null,
     val textX: Double = 0.0,
     val font: FontSpec = FontSpec(TextFlow.DEFAULT_SIZE_PT),
+    val rtl: Boolean = false,
 )
 
 /**
